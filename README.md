@@ -47,11 +47,9 @@
 
 ## 安装与启动
 
-不需要任何 `.bat`，在本目录下执行下面几条命令即可（PowerShell / CMD 都可以）：
+需要自行下载`Python` 环境，可以选择直接下载`Python`或者`miniConda`创建虚拟环境，然后下载依赖，<u>***启动的时候在管理员的命令行下***</u>，这样才能进行相关操作！
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\activate
 pip install -r requirements.txt
 python app.py
 ```
