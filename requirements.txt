@@ -1,0 +1,4 @@
+zstandard>=0.21
+pycryptodome>=3.20
+pysilk-mod>=6.0
+imageio-ffmpeg>=0.5

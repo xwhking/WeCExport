@@ -1,0 +1,716 @@
+"""读取已解密的微信数据库：会话、联系人、消息，并解析成统一结构。"""
+from __future__ import annotations
+
+import hashlib
+import html
+import os
+import re
+import sqlite3
+import struct
+import time
+import zlib  # noqa: F401  (保留：部分旧库可能使用 zlib 压缩)
+from functools import lru_cache
+
+import zstandard
+
+from .media import MD5_RE, MediaIndex, MediaResolver
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_dc = zstandard.ZstdDecompressor()
+
+
+def _connect(path: str, binary: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    if binary:
+        conn.text_factory = bytes
+    return conn
+
+
+def _as_bytes(value) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    return bytes(value)
+
+
+def decode_text(value, ct) -> str:
+    """WCDB 字段：WCDB_CT_*=4 表示 zstd 压缩。"""
+    data = _as_bytes(value)
+    if not data:
+        return ""
+    if ct == 4 or data[:4] == ZSTD_MAGIC:
+        try:
+            data = _dc.decompress(data)
+        except zstandard.ZstdError:
+            pass
+    return data.decode("utf-8", errors="ignore")
+
+
+# ---------------------------------------------------------------
+# 轻量 protobuf / XML 解析
+# ---------------------------------------------------------------
+def _read_varint(buf: bytes, pos: int):
+    result, shift = 0, 0
+    while pos < len(buf) and shift < 70:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, pos
+        shift += 7
+    raise ValueError("bad varint")
+
+
+def protobuf_fields(buf: bytes) -> list[tuple[int, int, object]]:
+    """返回 [(field_no, wire_type, value)]，解析失败返回已解析部分。"""
+    out, pos = [], 0
+    try:
+        while pos < len(buf):
+            tag, pos = _read_varint(buf, pos)
+            fno, wt = tag >> 3, tag & 7
+            if wt == 0:
+                val, pos = _read_varint(buf, pos)
+            elif wt == 1:
+                val, pos = buf[pos:pos + 8], pos + 8
+            elif wt == 2:
+                n, pos = _read_varint(buf, pos)
+                val, pos = buf[pos:pos + n], pos + n
+            elif wt == 5:
+                val, pos = buf[pos:pos + 4], pos + 4
+            else:
+                break
+            if pos > len(buf):
+                break
+            out.append((fno, wt, val))
+    except (ValueError, IndexError):
+        pass
+    return out
+
+
+def protobuf_hex_strings(buf: bytes) -> list[str]:
+    """递归收集 protobuf 里所有 32 位十六进制串（图片/视频的 md5、文件标识）。"""
+    found: list[str] = []
+    seen: set[int] = set()
+
+    def walk(data: bytes, depth: int) -> None:
+        if depth > 4 or not data:
+            return
+        for _fno, wt, val in protobuf_fields(data):
+            if wt != 2:
+                continue
+            if len(val) in (32, 34, 36, 40):
+                text = val.decode("ascii", errors="ignore")
+                m = MD5_RE.search(text.lower())
+                if m and m.group(0) not in found:
+                    found.append(m.group(0))
+                    continue
+            if len(val) == 16 and not all(32 <= b < 127 for b in val):
+                h = val.hex()
+                if h not in found:
+                    found.append(h)
+                continue
+            if len(val) > 4 and id(val) not in seen:
+                seen.add(id(val))
+                walk(val, depth + 1)
+
+    walk(buf, 0)
+    return found
+
+
+def _untag(s: str) -> str:
+    s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s or "", flags=re.S)
+    return html.unescape(re.sub(r"<[^>]{1,200}>", "", s)).strip()
+
+
+def xml_attr(xml: str, name: str) -> str:
+    m = re.search(r"\b" + re.escape(name) + r'\s*=\s*"([^"]*)"', xml or "")
+    return html.unescape(m.group(1)) if m else ""
+
+
+def xml_tag(xml: str, name: str) -> str:
+    m = re.search(r"<" + re.escape(name) + r"(?:\s[^>]*)?>(.*?)</" + re.escape(name) + r">", xml or "", re.S)
+    if not m:
+        return ""
+    return _untag(m.group(1))
+
+
+def xml_block(xml: str, name: str) -> str:
+    m = re.search(r"<" + re.escape(name) + r"(?:\s[^>]*)?>(.*?)</" + re.escape(name) + r">", xml or "", re.S)
+    return m.group(1) if m else ""
+
+
+def voice_transcript(packed: bytes) -> str:
+    """微信自带的语音转文字结果：packed_info_data 顶层字段 5 → 嵌套字段 1==2，字段 2 为文本。"""
+    for fno, wt, val in protobuf_fields(packed):
+        if fno != 5 or wt != 2:
+            continue
+        status, text = None, b""
+        for n, w, v in protobuf_fields(val):
+            if n == 1 and w == 0:
+                status = v
+            elif n == 2 and w == 2:
+                text = v
+        if status == 2 and text:
+            try:
+                return text.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
+    return ""
+
+
+def human_size(n: int) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}GB"
+
+
+def fmt_time(ts: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts))) if ts else ""
+
+
+def _summary_text(summary: str, last_type: int) -> str:
+    t = int(last_type or 0) & 0xFFFFFFFF
+    text = re.sub(r"^[^\n]{1,80}:\n", "", summary or "", count=1).replace("\r", "").replace("\n", " ").strip()
+    if not text:
+        return {3: "[图片]", 34: "[语音]", 43: "[视频]", 47: "[表情]", 49: "[链接/文件]"}.get(t, "")
+    if text.startswith("<"):
+        return _untag(text)[:120]
+    return text[:120]
+
+
+# ---------------------------------------------------------------
+class Store:
+    def __init__(self, name: str, decrypted_dir: str, media_dir: str):
+        self.name = name
+        self.decrypted_dir = decrypted_dir
+        base = decrypted_dir
+        if not os.path.exists(os.path.join(base, "session", "session.db")) \
+                and os.path.isdir(os.path.join(base, "db_storage")):
+            base = os.path.join(base, "db_storage")
+        self.base = base
+        self.session_db = os.path.join(base, "session", "session.db")
+        self.contact_db = os.path.join(base, "contact", "contact.db")
+        self.head_db = os.path.join(base, "head_image", "head_image.db")
+        msg_dir = os.path.join(base, "message")
+        self.message_dbs = sorted(
+            os.path.join(msg_dir, n) for n in os.listdir(msg_dir) if re.fullmatch(r"message_\d+\.db", n)) \
+            if os.path.isdir(msg_dir) else []
+        self.voice_dbs = sorted(
+            os.path.join(msg_dir, n) for n in os.listdir(msg_dir) if re.fullmatch(r"media_\d+\.db", n)) \
+            if os.path.isdir(msg_dir) else []
+        self.media = MediaResolver(name, media_dir) if media_dir and os.path.isdir(media_dir) else None
+        self._table_cache: dict[str, tuple[tuple, dict]] = {}
+        self._name_cache: dict[str, tuple[tuple, dict]] = {}
+        self._contacts: dict | None = None
+        self._self_wxid = ""
+        self._counts: dict[str, tuple[tuple, int]] = {}
+        self._days: dict[str, tuple[tuple, list]] = {}
+        self.ok = os.path.exists(self.session_db) and bool(self.message_dbs)
+
+    # ---- 表定位 ----
+    def _tables(self, db: str) -> dict:
+        try:
+            st = os.stat(db)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        hit = self._table_cache.get(db)
+        if hit and hit[0] == sig:
+            return hit[1]
+        tables: dict[str, str] = {}
+        try:
+            conn = _connect(db)
+            try:
+                for (n,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                    tables[str(n).lower()] = db
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        self._table_cache[db] = (sig, tables)
+        return tables
+
+    def table_db(self, table: str) -> str | None:
+        table = table.lower()
+        for db in self.message_dbs:
+            if table in self._tables(db):
+                return db
+        return None
+
+    @staticmethod
+    def msg_table(username: str) -> str:
+        return "msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+
+    def _names(self, db: str) -> dict:
+        try:
+            st = os.stat(db)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        hit = self._name_cache.get(db)
+        if hit and hit[0] == sig:
+            return hit[1]
+        names: dict[int, str] = {}
+        try:
+            conn = _connect(db, binary=True)
+            try:
+                for rowid, user in conn.execute("SELECT rowid, user_name FROM Name2Id"):
+                    names[int(rowid)] = user.decode("utf-8", errors="ignore") if isinstance(user, bytes) else str(user)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        self._name_cache[db] = (sig, names)
+        return names
+
+    # ---- 联系人 ----
+    def contacts(self) -> dict:
+        if self._contacts is not None:
+            return self._contacts
+        info: dict[str, dict] = {}
+        try:
+            conn = _connect(self.contact_db)
+            try:
+                for username, remark, nick, alias, local_type in conn.execute(
+                        "SELECT username, remark, nick_name, alias, local_type FROM contact"):
+                    if not username:
+                        continue
+                    info[username] = {"remark": remark or "", "nick": nick or "", "alias": alias or "",
+                                      "type": int(local_type or 0)}
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+        self._contacts = info
+        return info
+
+    def display_name(self, username: str) -> str:
+        c = self.contacts().get(username)
+        if c:
+            return c["remark"] or c["nick"] or username
+        return username
+
+    @property
+    def self_wxid(self) -> str:
+        """本人（号主）的 wxid。
+
+        判断依据：私聊表 Msg_<md5(对方)> 里只有两个人发言——对方和本人。所以“出现在最多张私聊表里的
+        发送者”就是本人（对方只出现在自己那张表里）。群聊表不参与统计。
+        """
+        if self._self_wxid:
+            return self._self_wxid
+        tables = {self.msg_table(s["username"]) for s in self.sessions(limit=100000)
+                  if not s["username"].endswith("@chatroom")}
+        appears: dict[str, int] = {}
+        for db in self.message_dbs:
+            wanted = sorted(tables.intersection(self._tables(db)))
+            if not wanted:
+                continue
+            names = self._names(db)
+            try:
+                conn = _connect(db)
+            except sqlite3.Error:
+                continue
+            try:
+                for table in wanted:
+                    # 只看每张表开头的少量消息，避免整表扫描
+                    ids = conn.execute(
+                        f"SELECT DISTINCT real_sender_id FROM (SELECT real_sender_id FROM [{table}] LIMIT 400)"
+                    ).fetchall()
+                    for uid in {int(i or 0) for (i,) in ids}:
+                        user = names.get(uid, "")
+                        if user:
+                            appears[user] = appears.get(user, 0) + 1
+                    # 领先优势已经足够明显就不用继续数了
+                    if len(appears) > 1:
+                        ranked = sorted(appears.values(), reverse=True)
+                        if ranked[0] >= 30 and ranked[0] >= ranked[1] * 3:
+                            break
+            except sqlite3.Error:
+                continue
+            finally:
+                conn.close()
+        best = max(appears, key=appears.get) if appears else ""
+        # 至少要在 3 张私聊表里出现，才认为是本人
+        self._self_wxid = best if best and appears[best] >= 3 else ""
+        return self._self_wxid
+
+    def avatar(self, username: str) -> bytes | None:
+        if not os.path.exists(self.head_db):
+            return None
+        try:
+            conn = _connect(self.head_db)
+            try:
+                row = conn.execute("SELECT image_buffer FROM head_image WHERE username=? ORDER BY update_time DESC LIMIT 1",
+                                   (username,)).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return None
+        return _as_bytes(row[0]) if row and row[0] else None
+
+    # ---- 会话 ----
+    def sessions(self, q: str = "", limit: int = 500, offset: int = 0) -> list[dict]:
+        out: list[dict] = []
+        try:
+            conn = _connect(self.session_db)
+            try:
+                rows = conn.execute(
+                    "SELECT username, summary, last_timestamp, last_msg_type, unread_count, sort_timestamp "
+                    "FROM SessionTable WHERE is_hidden=0 AND username IS NOT NULL AND username<>'' "
+                    "ORDER BY COALESCE(NULLIF(sort_timestamp,0), last_timestamp) DESC").fetchall()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return out
+        q = (q or "").strip().lower()
+        for username, summary, ts, last_type, unread, _sort in rows:
+            if not username or username.startswith("@"):
+                continue
+            name = self.display_name(username)
+            if q and q not in name.lower() and q not in (username or "").lower():
+                continue
+            out.append({"username": username, "name": name, "summary": _summary_text(summary or "", last_type),
+                        "time": int(ts or 0), "unread": int(unread or 0),
+                        "is_group": username.endswith("@chatroom")})
+        return out[offset: offset + limit]
+
+    def session_count(self) -> int:
+        try:
+            conn = _connect(self.session_db)
+            try:
+                return int(conn.execute("SELECT count(*) FROM SessionTable WHERE is_hidden=0").fetchone()[0])
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return 0
+
+    def message_count(self, username: str) -> int:
+        db = self.table_db(self.msg_table(username))
+        if not db:
+            return 0
+        table = self.msg_table(username)
+        try:
+            sig = (db, os.stat(db).st_mtime_ns)
+        except OSError:
+            sig = (db, 0)
+        hit = self._counts.get(table)
+        if hit and hit[0] == sig:
+            return hit[1]
+        try:
+            conn = _connect(db)
+            try:
+                n = int(conn.execute(f"SELECT count(*) FROM [{table}]").fetchone()[0])
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return 0
+        self._counts[table] = (sig, n)
+        return n
+
+    def range_count(self, username: str, start: int = 0, end: int = 0) -> int:
+        """某个时间范围内有多少条消息（导出时用来算进度）。"""
+        table = self.msg_table(username)
+        db = self.table_db(table)
+        if not db:
+            return 0
+        where, params = ["local_id > ?"], [0]
+        if start:
+            where.append("create_time >= ?")
+            params.append(int(start))
+        if end:
+            where.append("create_time <= ?")
+            params.append(int(end))
+        try:
+            conn = _connect(db)
+            try:
+                return int(conn.execute(f"SELECT count(*) FROM [{table}] WHERE " + " AND ".join(where),
+                                        params).fetchone()[0])
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return 0
+
+    def days(self, username: str) -> list[dict]:
+        """会话里有消息的每一天：[{day, ts, count, id}]，id 是这一天第一条消息的 local_id。"""
+        db = self.table_db(self.msg_table(username))
+        if not db:
+            return []
+        try:
+            sig = (db, os.stat(db).st_mtime_ns)
+        except OSError:
+            return []
+        hit = self._days.get(username)
+        if hit and hit[0] == sig:
+            return hit[1]
+        per_day: dict[str, dict] = {}
+        try:
+            conn = _connect(db)
+            try:
+                rows = conn.execute(f"SELECT local_id, create_time FROM [{self.msg_table(username)}]").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return []
+        for local_id, ts in sorted(rows):
+            day = time.strftime("%Y-%m-%d", time.localtime(int(ts or 0)))
+            item = per_day.setdefault(day, {"day": day, "ts": int(ts or 0), "count": 0, "id": int(local_id)})
+            item["count"] += 1
+        out = list(per_day.values())
+        self._days[username] = (sig, out)
+        return out
+
+    # ---- 消息 ----
+    _COLS = ("local_id, server_id, local_type, create_time, real_sender_id, message_content, "
+             "compress_content, packed_info_data, WCDB_CT_message_content")
+
+    def _query(self, username: str, where: str, params: list, order: str, limit: int | None):
+        db = self.table_db(self.msg_table(username))
+        if not db:
+            return []
+        sql = f"SELECT {self._COLS} FROM [{self.msg_table(username)}] {where} {order}"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        try:
+            conn = _connect(db, binary=True)
+            try:
+                return conn.execute(sql, params).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return []
+
+    def _rows_to_messages(self, username: str, db_of: dict, rows: list) -> list[dict]:
+        out = []
+        names = self._names(db_of["db"]) if db_of.get("db") else {}
+        me = self.self_wxid
+        for row in rows:
+            out.append(self.parse_message(username, row, names, me))
+        return out
+    def messages(self, username: str, before: int = 0, limit: int = 50, at: int = 0, after: int = 0) -> list[dict]:
+        """取一页消息，按时间正序返回。
+
+        before：取 local_id 小于它的消息（往旧翻）；after：取大于它的消息（往新翻）；
+        at：从这条消息开始（跳到某一天用）；都不传：最新的一页。
+        """
+        db = self.table_db(self.msg_table(username))
+        if not db:
+            return []
+        if after:
+            where, params, order = "WHERE local_id > ?", [int(after)], "ORDER BY local_id ASC"
+        elif at:
+            where, params, order = "WHERE local_id >= ?", [int(at)], "ORDER BY local_id ASC"
+        else:
+            where, params = ("WHERE local_id < ?", [int(before)]) if before else ("", [])
+            order = "ORDER BY local_id DESC"
+            order = "ORDER BY local_id DESC"
+        rows = self._query(username, where, params, order, limit)
+        msgs = [self.parse_message(username, r, self._names(db), self.self_wxid) for r in rows]
+        if not (after or at):
+            msgs.reverse()
+        return msgs
+
+    def messages_range(self, username: str, start: int = 0, end: int = 0, batch: int = 2000):
+        """按时间范围顺序遍历（导出用），生成器。"""
+        db = self.table_db(self.msg_table(username))
+        if not db:
+            return
+        names = self._names(db)
+        me = self.self_wxid
+        where, params = ["local_id > ?"], [0]
+        if start:
+            where.append("create_time >= ?")
+            params.append(int(start))
+        if end:
+            where.append("create_time <= ?")
+            params.append(int(end))
+        where_sql = "WHERE " + " AND ".join(where)
+        while True:
+            rows = self._query(username, where_sql, params, "ORDER BY local_id ASC", batch)
+            if not rows:
+                return
+            for r in rows:
+                yield self.parse_message(username, r, names, me)
+            if len(rows) < batch:
+                return
+            params[0] = rows[-1][0]
+
+    def parse_message(self, username: str, row, names: dict, me: str) -> dict:
+        local_id, server_id, local_type, create_time, sender_id, content, compress, packed, ct1 = row
+        mtype = int(local_type or 0) & 0xFFFFFFFF
+        subtype = int(local_type or 0) >> 32
+        text = decode_text(content, ct1)
+        if not text and compress is not None:
+            text = decode_text(compress, None) or text
+        packed = _as_bytes(packed)
+        sender = names.get(int(sender_id or 0), "") or username
+        msg = {
+            "id": int(local_id), "server_id": str(server_id or 0), "type": mtype, "subtype": subtype,
+            "time": int(create_time or 0), "sender": sender,
+            "sender_name": self.display_name(sender) if not username.endswith("@chatroom") else sender,
+            "is_send": bool(me) and sender == me, "kind": "unknown", "text": "", "raw": text,
+        }
+        chat = username
+        try:
+            self._fill(msg, text, packed, chat, names)
+        except Exception as e:  # noqa: BLE001 —— 单条消息解析失败不影响其余
+            msg["kind"], msg["text"] = "unknown", f"[解析失败] {e}"
+        if msg["kind"] == "unknown":
+            msg["text"] = msg["text"] or f"[未支持的消息类型 {mtype}/{subtype}]"
+        return msg
+
+    def _group_prefix(self, text: str) -> tuple[str, str]:
+        """群聊消息形如 "wxid_xxx:\\n正文"。"""
+        m = re.match(r"^([^\n:<]{1,80}):\n", text or "")
+        return (m.group(1), text[m.end():]) if m else ("", text)
+
+    def _fill(self, m: dict, text: str, packed: bytes, chat: str, names: dict) -> None:
+        mtype, sub = m["type"], m["subtype"]
+        prefix, body = self._group_prefix(text)
+        if prefix and chat.endswith("@chatroom"):
+            sender = prefix
+            m["sender_name"] = self.display_name(sender)
+            m["is_send"] = sender == self.self_wxid
+        md5s = protobuf_hex_strings(packed) if packed else []
+        m["md5s"] = md5s
+
+        if mtype == 1:
+            m["kind"], m["text"] = "text", body
+        elif mtype == 3:
+            m["kind"] = "image"
+            xml_md5 = xml_attr(body, "md5") or xml_attr(body, "cdnthumbmd5")
+            m["md5s"] = ([xml_md5] if MD5_RE.fullmatch(xml_md5 or "") else []) + md5s
+            m["text"] = "[图片]"
+        elif mtype == 34:
+            m["kind"] = "voice"
+            m["duration"] = round(int(xml_attr(body, "voicelength") or 0) / 1000, 1)
+            m["transcript"] = voice_transcript(packed)
+            m["text"] = f"[语音] {m['duration']:.0f}″" + (f"  {m['transcript']}" if m["transcript"] else "")
+        elif mtype == 42:
+            m["kind"] = "card"
+            m["text"] = "[名片] " + xml_attr(text, "nickname")
+        elif mtype == 43:
+            m["kind"] = "video"
+            m["duration"] = int(xml_attr(body, "playlength") or 0)
+            m["md5s"] = md5s + ([xml_attr(body, "md5")] if MD5_RE.fullmatch(xml_attr(body, "md5") or "") else [])
+            m["text"] = f"[视频] {m['duration']}″"
+        elif mtype == 47:
+            m["kind"] = "emoji"
+            m["md5s"] = ([xml_attr(text, "md5")] if xml_attr(text, "md5") else []) + md5s
+            m["text"] = "[表情]"
+        elif mtype == 48:
+            m["kind"] = "location"
+            m["text"] = "[位置] " + (xml_attr(text, "poiname") or xml_attr(text, "label"))
+        elif mtype == 49:
+            self._fill_app(m, body, md5s)
+        elif mtype == 35:
+            m["kind"] = "mail"
+            m["text"] = "[邮件] " + " ".join(x for x in (xml_tag(text, "subject"), xml_tag(text, "sender"), xml_tag(text, "digest")) if x)
+        elif mtype == 50:
+            m["kind"] = "call"
+            m["text"] = "[音视频通话] " + (xml_tag(text, "msg") or _untag(text))
+            m["duration"] = int(xml_attr(text, "duration") or 0) // 1000
+        elif mtype == 10000 or mtype == 10002:
+            m["kind"] = "system"
+            m["text"] = xml_tag(body, "content") or _untag(body)
+        else:
+            m["text"] = _untag(body)[:200]
+
+    def _fill_app(self, m: dict, xml: str, md5s: list[str]) -> None:
+        block = xml_block(xml, "appmsg") or xml
+        ref = xml_block(block, "refermsg")
+        # 引用消息里也有一组 <type>/<title>（被引用内容的），先剔除再读取本条消息的字段
+        app = block.replace(ref, "", 1) if ref else block
+        aType = xml_tag(app, "type") or str(m["subtype"])
+        if "<" not in block.lstrip()[:5]:
+            m["kind"], m["text"] = "text", _untag(block)
+            return
+        title, des = xml_tag(app, "title"), xml_tag(app, "des")
+        m["title"], m["des"] = title, des
+        m["url"] = xml_tag(app, "url")
+        m["app_type"] = aType
+        if aType in ("6", "74"):
+            m["kind"] = "file"
+            m["file_name"] = title
+            m["file_size"] = int(xml_tag(app, "totallen") or xml_tag(xml_block(app, "appattach") or "", "totallen") or 0)
+            m["text"] = f"[文件] {title}" + (f" ({human_size(m['file_size'])})" if m["file_size"] else "")
+        elif aType == "57" or ref:
+            q = xml_tag(ref, "content")
+            if q.lstrip().startswith("<"):
+                q = ("[图片]" if "<img" in q else "[视频]" if "<videomsg" in q else _untag(q))
+            m["kind"] = "quote"
+            m["quote"] = {"name": xml_tag(ref, "displayname"), "content": q, "type": xml_tag(ref, "type")}
+            m["text"] = title
+        elif aType == "8":
+            m["kind"] = "gif"
+            attach = xml_block(app, "appattach") or ""
+            # 新版微信把 md5 放在 <appattach><emoticonmd5> 标签里，旧版是 emoticonmd5="..." 属性
+            g = xml_tag(attach, "emoticonmd5") or xml_tag(app, "emoticonmd5") or xml_attr(attach, "emoticonmd5") \
+                or xml_attr(app, "emoticonmd5") or xml_attr(app, "md5") or xml_tag(app, "md5")
+            m["md5s"] = ([g] if MD5_RE.fullmatch(g or "") else []) + md5s
+            m["text"] = "[动图]"
+        elif aType == "2000":
+            pay = xml_block(app, "wcpayinfo")
+            m["kind"] = "transfer"
+            m["amount"] = xml_tag(pay, "feedesc") or xml_tag(pay, "title")
+            m["text"] = f"[转账] {m['amount']}".strip()
+        elif aType == "2001":
+            m["kind"] = "redpacket"
+            pay = xml_block(app, "wcpayinfo") or xml
+            m["amount"] = xml_tag(pay, "feedesc")
+            m["text"] = "[红包] " + (xml_tag(pay, "receivertitle") or des or title)
+        elif aType == "19":
+            m["kind"] = "record"
+            items = [(_untag(xml_tag(b, "datadesc") or xml_tag(b, "datatitle")), xml_attr(b, "datatype"))
+                     for b in re.findall(r"<dataitem\b[^>]*>.*?</dataitem>", xml_block(xml, "recordinfo") or xml, re.S)]
+            m["items"] = [t for t, _k in items if t][:50]
+            m["text"] = "[聊天记录] " + title
+        elif aType == "62":
+            m["kind"] = "pat"
+            m["text"] = "[拍一拍] " + title
+        elif aType == "51" or xml_block(app, "finderFeed") or xml_block(app, "finderLive"):
+            m["kind"] = "channel"
+            m["text"] = "[视频号] " + (title or des)
+        elif aType == "17":
+            m["kind"] = "system"
+            m["text"] = title or "[位置共享]"
+        elif aType in ("33", "36", "30") or xml_block(app, "weappinfo"):
+            m["kind"] = "miniapp"
+            m["text"] = "[小程序] " + (title or des)
+        elif aType == "3":
+            m["kind"] = "music"
+            m["text"] = "[音乐] " + title
+        elif aType in ("5", "4", "0", "1") or (title or des):
+            m["kind"] = "link" if m["url"] else "app"
+            m["thumb"] = xml_tag(app, "thumburl") or xml_tag(app, "cdnthumburl")
+            m["source"] = xml_tag(xml_block(app, "appinfo") or "", "appname")
+            m["text"] = title or des or "[链接]"
+        else:
+            m["text"] = "[应用消息] " + (title or des or m["url"] or f"类型 {aType}")
+
+    # ---- 语音数据 ----
+    def voice_wav(self, username: str, local_id: int, create_time: int) -> bytes | None:
+        for db in self.voice_dbs:
+            try:
+                conn = _connect(db, binary=True)
+                try:
+                    row = conn.execute("SELECT rowid FROM Name2Id WHERE user_name=?", (username,)).fetchone()
+                    if not row:
+                        continue
+                    rows = conn.execute(
+                        "SELECT voice_data FROM VoiceInfo WHERE chat_name_id=? AND local_id=? AND create_time=? "
+                        "ORDER BY data_index", (row[0], local_id, create_time)).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+            chunks = [_as_bytes(r[0]) for r in rows if r[0]]
+            if chunks:
+                from .media import silk_to_wav
+
+                return silk_to_wav(chunks)
+        return None

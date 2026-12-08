@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信聊天记录查看器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">微</span><span class="bn">微信聊天记录查看器</span></div>
+  <select id="account" title="选择账号"></select>
+  <nav class="tabs">
+    <button class="tab active" data-tab="chat">聊天记录</button>
+    <button class="tab" data-tab="export">导出</button>
+    <button class="tab" data-tab="data">数据与解密</button>
+  </nav>
+</header>
+
+<main>
+  <!-- 聊天记录 -->
+  <section id="tab-chat" class="panel active">
+    <aside class="sessions">
+      <input id="session-search" type="search" placeholder="搜索会话（备注 / 昵称 / wxid）">
+      <div id="session-list" class="session-list"></div>
+    </aside>
+    <section class="chat">
+      <div class="chat-head">
+        <div class="chat-title"><span id="chat-name">请选择会话</span><small id="chat-count"></small><small id="chat-pos"></small></div>
+        <div class="chat-tools">
+          <button id="chat-latest" class="ghost" title="回到最新的消息">回到最新</button>
+          <button id="chat-jump" class="ghost" title="跳到某一天">跳到日期</button>
+          <button id="chat-export" class="ghost">导出这个会话</button>
+        </div>
+      </div>
+      <div class="chat-body">
+        <div id="messages" class="messages"><div class="empty" id="chat-empty">在左侧选择一个会话查看聊天记录</div></div>
+        <div class="date-pill" id="date-pill" hidden></div>
+        <div class="timeline" id="timeline" hidden title="整个会话的时间轴：点一下可以跳到对应日期">
+          <canvas id="tl-canvas" width="14" height="300"></canvas>
+          <div class="tl-marker" id="tl-marker"></div>
+        </div>
+        <div class="tl-tip" id="tl-tip" hidden></div>
+        <button class="to-bottom" id="to-bottom" hidden>↓ 有更新的消息</button>
+        <div class="jump-menu" id="jump-menu" hidden></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- 导出 -->
+  <section id="tab-export" class="panel">
+    <div class="page">
+      <div class="export-top">
+        <div class="card step">
+          <div class="card-head">
+            <span class="step-no">1</span>
+            <h3>选择要导出的会话</h3>
+            <span class="pill" id="export-picked">已选 0 个</span>
+          </div>
+          <div class="toolbar">
+            <input id="export-search" type="search" placeholder="搜索会话（备注 / 昵称 / wxid）">
+            <label class="check inline"><input type="checkbox" id="export-all" checked><span>全部会话</span></label>
+          </div>
+          <div id="export-list" class="export-list"></div>
+          <p class="hint">勾选“全部会话”会导出当前账号的所有会话；取消后可以只勾选需要的会话（数字是每个会话的消息条数）。</p>
+        </div>
+
+        <div class="card step">
+          <div class="card-head">
+            <span class="step-no">2</span>
+            <h3>导出设置</h3>
+          </div>
+          <label class="field">导出格式
+            <select id="export-format">
+              <option value="html">HTML 网页（推荐，可直接看图片 / 播放视频语音）</option>
+              <option value="json">JSON（结构化数据）</option>
+              <option value="txt">TXT 纯文本</option>
+            </select>
+          </label>
+          <div class="row2">
+            <label class="field">开始日期 <input type="date" id="export-start"></label>
+            <label class="field">结束日期 <input type="date" id="export-end"></label>
+          </div>
+          <p class="hint">日期都不填 = 导出全部时间；填了就只导出这个范围内的消息。</p>
+          <label class="check"><input type="checkbox" id="export-media" checked><span>同时导出媒体文件（图片、视频、语音、文件）</span></label>
+          <label class="field">保存到 <input type="text" id="export-dir" placeholder="留空则保存到软件目录下的 export 文件夹"></label>
+          <div class="actions">
+            <button id="export-start-btn" class="primary big">开始导出</button>
+            <span class="lock-tip" id="export-lock" hidden>导出进行中，结束后才能再次导出</span>
+          </div>
+          <p class="hint">HTML / JSON / TXT 都包含全部消息类型；语音会转成 WAV，图片会自动解密。视频和文件按原文件复制，体积大时导出需要一些时间。</p>
+        </div>
+      </div>
+
+      <div class="card job" id="export-log-card" hidden>
+        <div class="card-head">
+          <span class="step-no">3</span>
+          <h3>导出进度</h3>
+          <span class="pill" id="export-state">准备中</span>
+        </div>
+        <div class="job-bar">
+          <div class="progress big"><div id="export-bar"></div></div>
+          <div class="job-line"><b id="export-pct">0%</b><span id="export-step">等待开始</span></div>
+        </div>
+        <div class="job-stats">
+          <div class="stat"><span>已用时间</span><b id="export-elapsed">–</b></div>
+          <div class="stat"><span>预计剩余</span><b id="export-eta">–</b></div>
+          <div class="stat"><span>已处理消息</span><b id="export-done">–</b></div>
+          <div class="stat"><span>处理速度</span><b id="export-speed">–</b></div>
+        </div>
+        <div class="log-head">
+          <span class="lh-title">操作日志</span>
+          <label class="check inline small"><input type="checkbox" id="export-autoscroll" checked><span>自动滚动</span></label>
+          <button class="ghost tiny" id="export-log-copy" type="button">复制日志</button>
+        </div>
+        <div id="export-log" class="log"></div>
+        <div id="export-result"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 数据与解密 -->
+  <section id="tab-data" class="panel">
+    <div class="page">
+      <div class="card step">
+        <div class="card-head"><h3>微信数据目录</h3></div>
+        <div class="row2">
+          <input type="text" id="data-root" placeholder="例如 D:\WeChat Files\xwechat_files">
+          <button id="data-root-save" class="primary">保存</button>
+        </div>
+        <p class="hint">软件会自动读取该目录下的各个账号（wxid_xxx）。修改后请点击“保存”。</p>
+      </div>
+      <div class="card step">
+        <div class="card-head"><h3>账号</h3></div>
+        <div class="table-wrap"><table id="account-table" class="table"></table></div>
+        <p class="hint">“解密”会从正在运行的微信进程里读取数据库密钥（只读），然后解密到软件目录 data\decrypted 下，原文件不会被修改。微信必须处于登录状态；如果提取失败，请右键“以管理员身份运行”本软件。</p>
+      </div>
+      <div class="export-top">
+        <div class="card step">
+          <div class="card-head"><h3>手动输入数据库密钥</h3></div>
+          <p class="hint">自动提取失败时使用。输入 32 字节的十六进制密钥（64 个字符），可以是 enc_key，也可以是 passphrase（会自动尝试两种方式）。</p>
+          <input type="text" id="manual-key" placeholder="0123456789abcdef…（64 位十六进制）">
+          <button id="manual-key-btn" class="primary">验证并解密</button>
+        </div>
+        <div class="card step">
+          <div class="card-head"><h3>图片密钥</h3></div>
+          <p class="hint">新版微信的图片（.dat）需要单独的密钥。软件会先根据本机配置推导，失败时扫描微信进程内存。</p>
+          <div class="row2">
+            <input type="text" id="img-xor" placeholder="XOR 键（如 1D）">
+            <input type="text" id="img-aes" placeholder="AES 键（16 位字母数字）">
+          </div>
+          <button id="img-key-btn" class="primary">获取 / 验证图片密钥</button>
+        </div>
+        <div class="card step">
+          <div class="card-head"><h3>导入已解密的数据库</h3></div>
+          <p class="hint">如果之前已经用本软件、wcdb_key_tool 或 WeChatDataAnalysis 解密过，可以直接选择那个目录。</p>
+          <input type="text" id="import-path" placeholder="解密输出目录（里面有 session、message 等文件夹）">
+          <button id="import-btn" class="primary">导入</button>
+        </div>
+      </div>
+      <div class="card job" id="decrypt-log-card" hidden>
+        <div class="card-head">
+          <h3>解密 / 密钥任务日志</h3>
+          <span class="pill" id="decrypt-state">准备中</span>
+        </div>
+        <div class="job-bar">
+          <div class="progress big"><div id="decrypt-bar"></div></div>
+          <div class="job-line"><b id="decrypt-pct">0%</b><span id="decrypt-step">等待开始</span></div>
+        </div>
+        <div id="decrypt-log" class="log"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

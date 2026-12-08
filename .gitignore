@@ -1,0 +1,35 @@
+# ---- 运行时数据：包含聊天记录、数据库、密钥、缓存、导出结果，绝不要提交 ----
+data/
+export/
+decrypted/
+*.db
+*.db-wal
+*.db-shm
+*.dat
+*.sqlite
+*.sqlite3
+*.wav
+*.mp4
+*.silk
+
+# ---- Python ----
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- 本地临时文件 ----
+_demo/
+*.log
+*.tmp
