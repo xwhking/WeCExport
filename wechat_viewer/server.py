@@ -374,11 +374,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "该账号还没有解密后的数据库，请先在“数据与解密”页解密"}, 400)
         if method == "GET" and path == "/api/sessions":
             offset = int(q.get("offset", 0))
-            sessions = st.sessions(q.get("q", ""), int(q.get("limit", 500)), offset)
+            sessions = st.sessions(q.get("q", ""), int(q.get("limit", 500)), offset, q.get("kind", ""))
             if q.get("count") in ("1", "true"):   # 带上每个会话的消息条数（较慢，导出页分两步加载）
                 for s in sessions:
                     s["count"] = st.message_count(s["username"])
-            return self._json({"sessions": sessions, "total": st.session_count()})
+            # kinds：每个大类（单聊 / 群聊 / 公众号 / 企业微信 / 其他）各有多少个会话
+            return self._json({"sessions": sessions, "total": st.session_count(), "kinds": st.kind_counts()})
         if method == "GET" and path == "/api/session_counts":
             # 单独返回每个会话的消息条数：会话多时较慢，所以不和列表一起返回，前端拿到后再填进列表
             counts = {}

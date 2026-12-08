@@ -2,11 +2,61 @@
 'use strict';
 
 const $ = (s) => document.querySelector(s);
-const state = { account: '', chat: '', status: null, sessions: [], exportSessions: null, exportSessionsLoaded: false };
+const state = {
+  account: '', chat: '', status: null,
+  sessions: [],            // 当前账号的全部会话（一次取回，分类和搜索都在本地做，秒出结果）
+  kinds: {},               // 后端统计的每个大类会话数
+  cat: 'all',              // 聊天页当前选中的分类
+  q: '',                   // 聊天页的搜索词
+  exportSessions: null, exportSessionsLoaded: false,
+  exportCat: 'all',        // 导出页当前选中的分类
+};
 const PAGE_FIRST = 60, PAGE_MORE = 80, KEEP_VIEWS = 8;
+
+/* 会话分类：界面上的 6 个大类。chat / group / official / wecom / other 由后端给出 */
+const CATS = [
+  { id: 'all', label: '全部' },
+  { id: 'chat', label: '单聊' },
+  { id: 'group', label: '群聊' },
+  { id: 'official', label: '公众号' },
+  { id: 'wecom', label: '企业微信' },
+  { id: 'other', label: '其他' },
+];
+/* 每个会话右侧的小标签：好友不显示，其余标出类型 */
+const KIND_TAG = {
+  group: { t: '群聊', c: 'group' },
+  official: { t: '公众号', c: 'official' },
+  wecom: { t: '企微', c: 'wecom' },
+  system: { t: '系统', c: 'system' },
+  stranger: { t: '非好友', c: 'stranger' },
+};
+const catOf = (s) => s.category || (s.username && s.username.endsWith('@chatroom') ? 'group' : 'chat');
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/* 把命中的搜索词标亮（先转义再插入 <mark>，不会破坏 HTML） */
+function hl(text, q) {
+  const s = String(text ?? '');
+  const k = (q || '').trim().toLowerCase();
+  if (!k) return esc(s);
+  const low = s.toLowerCase();
+  let out = '', i = 0;
+  for (;;) {
+    const hit = low.indexOf(k, i);
+    if (hit < 0) { out += esc(s.slice(i)); break; }
+    out += esc(s.slice(i, hit)) + '<mark>' + esc(s.slice(hit, hit + k.length)) + '</mark>';
+    i = hit + k.length;
+  }
+  return out;
+}
+function debounce(fn, ms = 140) {
+  let t = 0;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
+/* 列表加载时的占位骨架：比“加载中…”三个字更不容易让人觉得卡住 */
+function skeleton(n = 6, cls = 'sk-row') {
+  return Array.from({ length: n }, () => `<div class="${cls}"><i></i><span><b></b><em></em></span></div>`).join('');
 }
 function el(html) {
   const t = document.createElement('template');
@@ -116,7 +166,18 @@ async function init() {
     loadSessions();
     if ($('#tab-export').classList.contains('active')) loadExportList();
   });
-  $('#session-search').addEventListener('input', () => loadSessions($('#session-search').value));
+  $('#session-search').addEventListener('input', () => {
+    state.q = $('#session-search').value.trim();
+    $('#session-clear').hidden = !state.q;
+    debouncedRenderSessions();
+  });
+  $('#session-clear').addEventListener('click', () => {
+    $('#session-search').value = '';
+    state.q = '';
+    $('#session-clear').hidden = true;
+    renderSessions();
+    $('#session-search').focus();
+  });
   $('#chat-export').addEventListener('click', () => {
     switchTab('export');
     $('#export-all').checked = false;
@@ -128,14 +189,21 @@ async function init() {
   $('#chat-jump').addEventListener('click', (e) => { e.stopPropagation(); toggleJumpMenu(); });
   $('#to-bottom').addEventListener('click', () => jumpToLatest());
   $('#messages').addEventListener('scroll', onScroll);
+  ['wheel', 'touchmove', 'keydown'].forEach((ev) =>
+    $('#messages').addEventListener(ev, () => { lastUserScroll = Date.now(); }, { passive: true }));
   bindTimeline();
   bindExport();
   bindData();
   renderAccounts();
   pollJob('decrypt', 'decrypt');
   resumeExport();   // 页面刷新时如果还有导出在跑，继续显示它的进度并锁定按钮
-  // 支持用网址直接打开某个标签页 / 会话：/?tab=export  /?tab=chat&chat=wxid_xxx
+  // 支持用网址直接打开某个标签页 / 会话 / 分类 / 搜索：
+  //   /?tab=export   /?tab=chat&chat=wxid_xxx   /?tab=chat&cat=group&q=项目   /?tab=export&ecat=official&eq=示例
   const params = new URLSearchParams(location.search);
+  if (params.get('cat')) state.cat = params.get('cat');
+  if (params.get('q')) { state.q = params.get('q'); $('#session-search').value = state.q; }
+  if (params.get('ecat')) state.exportCat = params.get('ecat');
+  if (params.get('eq')) $('#export-search').value = params.get('eq');
   if (params.get('tab')) switchTab(params.get('tab'));
   await loadSessions();
   const want = params.get('chat');
@@ -153,28 +221,78 @@ function switchTab(name) {
 }
 
 /* ---------------- 会话列表 ---------------- */
-async function loadSessions(q = '') {
+const debouncedRenderSessions = debounce(() => renderSessions(), 120);
+/* 分类 + 搜索都在本地过滤：会话列表一次取回，切换分类、输入关键词都是即时响应 */
+function filterSessions(list, cat, q) {
+  const key = (q || '').trim().toLowerCase();
+  return (list || []).filter((s) => {
+    if (cat && cat !== 'all' && catOf(s) !== cat) return false;
+    if (!key) return true;
+    return `${s.name || ''}\n${s.username || ''}\n${s.summary || ''}`.toLowerCase().includes(key);
+  });
+}
+/* 每个分类有多少个会话（按搜索词过滤后统计，所以搜索时数字会跟着变） */
+function countCats(list, q) {
+  const out = { all: 0, chat: 0, group: 0, official: 0, wecom: 0, other: 0 };
+  for (const s of filterSessions(list, 'all', q)) { out.all += 1; out[catOf(s)] = (out[catOf(s)] || 0) + 1; }
+  return out;
+}
+function renderChips(sel, counts, cur, onPick) {
+  const box = $(sel);
+  if (!box) return;
+  box.innerHTML = CATS.map((c) => `<button type="button" class="chip${c.id === cur ? ' on' : ''}" data-cat="${c.id}"
+      aria-pressed="${c.id === cur}"><span>${c.label}</span><i>${counts[c.id] || 0}</i></button>`).join('');
+  box.onclick = (e) => {
+    const b = e.target.closest('.chip');
+    if (b && b.dataset.cat !== cur) onPick(b.dataset.cat);
+  };
+}
+
+async function loadSessions() {
   if (!state.account) return;
   const list = $('#session-list');
-  list.innerHTML = '<div class="empty">加载中…</div>';
+  list.innerHTML = skeleton(7);
   try {
-    const data = await api('sessions', { name: state.account, q, limit: 600 });
-    state.sessions = data.sessions;
-    list.innerHTML = '';
-    if (!data.sessions.length) { list.innerHTML = '<div class="empty">没有匹配的会话</div>'; return; }
-    const frag = document.createDocumentFragment();
-    for (const s of data.sessions) {
-      const node = el(`<div class="session${s.username === state.chat ? ' active' : ''}" data-u="${esc(s.username)}">
-        <img src="${avatarUrl(state.account, s.username)}" loading="lazy" alt="">
-        <div class="s-main"><div class="s-name">${esc(s.name)}${s.is_group ? ' <small style="color:#a0a5ad">群</small>' : ''}</div>
-        <div class="s-sum">${esc(s.summary)}</div></div><div class="s-time">${shortTime(s.time)}</div></div>`);
-      node.addEventListener('click', () => openChat(s.username, s.name));
-      frag.appendChild(node);
-    }
-    list.appendChild(frag);
+    const data = await api('sessions', { name: state.account, limit: 20000 });
+    state.sessions = data.sessions || [];
+    state.kinds = data.kinds || {};
+    renderSessions();
   } catch (e) {
     list.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
   }
+}
+
+function renderSessions() {
+  const list = $('#session-list');
+  const counts = countCats(state.sessions, state.q);
+  renderChips('#session-chips', counts, state.cat, (cat) => { state.cat = cat; renderSessions(); });
+  const items = filterSessions(state.sessions, state.cat, state.q);
+  const catName = (CATS.find((c) => c.id === state.cat) || CATS[0]).label;
+  setText('#session-count', state.q
+    ? `“${state.q}” 在${catName}里找到 ${items.length} 个会话`
+    : `${catName} · 共 ${items.length} 个会话`);
+  const clear = $('#session-clear');
+  if (clear) clear.hidden = !state.q;
+  list.replaceChildren();
+  if (!items.length) {
+    list.innerHTML = `<div class="empty">${state.sessions.length ? '没有匹配的会话，换个关键词或分类试试' : '这个账号还没有会话'}</div>`;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const s of items) {
+    const tag = KIND_TAG[s.kind] || (s.is_group ? KIND_TAG.group : null);
+    const unread = s.unread > 0 ? `<b class="s-unread">${s.unread > 99 ? '99+' : s.unread}</b>` : '';
+    const node = el(`<div class="session${s.username === state.chat ? ' active' : ''}" data-u="${esc(s.username)}">
+      <img class="s-ava" src="${avatarUrl(state.account, s.username)}" loading="lazy" alt="">
+      <div class="s-main">
+        <div class="s-top"><span class="s-name">${hl(s.name, state.q)}</span>${tag ? `<span class="tag ${tag.c}">${tag.t}</span>` : ''}</div>
+        <div class="s-sum">${hl(s.summary, state.q) || '<span class="s-none">（没有消息）</span>'}</div>
+      </div>
+      <div class="s-side"><span class="s-time">${shortTime(s.time)}</span>${unread}</div></div>`);
+    node.addEventListener('click', () => openChat(s.username, s.name));
+    frag.appendChild(node);
+  }
+  list.appendChild(frag);
 }
 
 /* ---------------- 消息 ----------------
@@ -220,18 +338,22 @@ async function openChat(username, name) {
   b.replaceChildren(statusTop, v.feed, statusBottom);
   document.querySelectorAll('.session').forEach((n) => n.classList.toggle('active', n.dataset.u === username));
   $('#chat-name').textContent = name;
+  const info = state.sessions.find((x) => x.username === username);
+  const tag = KIND_TAG[(info && info.kind) || (username.endsWith('@chatroom') ? 'group' : '')];
+  const kindEl = $('#chat-kind');
+  if (kindEl) { kindEl.hidden = !tag; if (tag) { kindEl.textContent = tag.t; kindEl.className = 'tag ' + tag.c; } }
   $('#timeline').hidden = false;
   $('#date-pill').hidden = false;
   loadDays(v);
   if (v.nodes.length) {                                       // 以前打开过：原样恢复
-    b.scrollTop = v.scrollTop;
-    updateChrome(v);
+    scrollTo(v.scrollTop);
+    updateChrome(v, true);
     return;
   }
-  b.scrollTop = 0;
+  scrollTo(0);
   setStatus(statusTop, '正在加载…');
   await loadPage(v, { latest: true });
-  if (cur === v) { b.scrollTop = b.scrollHeight; updateChrome(v); setStatus(statusTop, v.eofOld ? '已经是最早的消息' : ''); }
+  if (cur === v) { scrollTo(box().scrollHeight); updateChrome(v, true); setStatus(statusTop, v.eofOld ? '已经是最早的消息' : ''); }
 }
 
 /* 向服务器取一页消息。opts: {latest} 从最新一条开始；{before} 更早；{after} 更新；{at} 从某一天开始 */
@@ -297,6 +419,13 @@ function setStatus(node, text) {
   node.querySelector('span').textContent = text || '';
 }
 
+/* 程序自己改滚动位置时浏览器同样会触发 scroll 事件：只有用户真的在滚（滚轮 / 触摸 / 键盘）
+   才弹“当前日期”标签，否则刚打开会话就有一个标签压在日期分隔条上。 */
+let lastUserScroll = -1e12;
+function scrollTo(top) {
+  box().scrollTop = top;
+}
+
 async function loadOlder(v) {
   if (v.eofOld || v.busyOld || !v.nodes.length) return;
   v.busyOld = true;
@@ -306,9 +435,9 @@ async function loadOlder(v) {
   await loadPage(v, { before: true });
   v.busyOld = false;
   if (gen !== v.gen || cur !== v) return;
-  b.scrollTop = top + (b.scrollHeight - height);              // 正在看的消息保持在原处
+  scrollTo(top + (b.scrollHeight - height));                   // 正在看的消息保持在原处
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
-  updateChrome(v);
+  updateChrome(v, true);
 }
 
 async function loadNewer(v) {
@@ -319,8 +448,8 @@ async function loadNewer(v) {
   v.busyNew = false;
   if (gen !== v.gen || cur !== v) return;
   const b = box();
-  if (b.scrollHeight - b.clientHeight - b.scrollTop < 80) b.scrollTop = b.scrollHeight;
-  updateChrome(v);
+  if (b.scrollHeight - b.clientHeight - b.scrollTop < 80) scrollTo(b.scrollHeight);
+  updateChrome(v, true);
   if (r && r.msgs.length && !v.eofNew && b.scrollHeight - b.clientHeight - b.scrollTop < 500) loadNewer(v);
 }
 
@@ -328,14 +457,14 @@ async function jumpToLatest() {
   if (!cur) return;
   const v = cur;
   closeJumpMenu();
-  if (v.eofNew && v.nodes.length) { box().scrollTop = box().scrollHeight; return; }
+  if (v.eofNew && v.nodes.length) { scrollTo(box().scrollHeight); return; }
   v.gen++;
   v.busyOld = v.busyNew = false;
   await loadPage(v, { latest: true });
   if (cur !== v) return;
-  box().scrollTop = box().scrollHeight;
+  scrollTo(box().scrollHeight);
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
-  updateChrome(v);
+  updateChrome(v, true);
 }
 
 async function jumpToDay(day) {
@@ -344,13 +473,13 @@ async function jumpToDay(day) {
   v.gen++;
   v.busyOld = v.busyNew = false;
   closeJumpMenu();
-  box().scrollTop = 0;
+  scrollTo(0);
   setStatus(statusTop, '正在跳转…');
   await loadPage(v, { at: day.id });
   if (cur !== v) return;
-  box().scrollTop = 0;                                        // 这一天的第一条消息显示在最上面
+  scrollTo(0);                                                 // 这一天的第一条消息显示在最上面
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
-  updateChrome(v);
+  updateChrome(v, true);
 }
 
 /* 滚动：到顶自动往前加载，到底自动往后加载，并更新“现在看到哪一天” */
@@ -367,7 +496,7 @@ function onScroll() {
     if (b.scrollTop < 240) loadOlder(v);
     if (distBottom < 600) loadNewer(v);
     $('#to-bottom').hidden = v.eofNew || distBottom < 80;
-    updateChrome(v);
+    updateChrome(v, Date.now() - lastUserScroll > 600);
   });
 }
 
@@ -383,7 +512,7 @@ function showPill(text) {
 }
 
 /* 更新：顶部日期标签、时间轴上的位置标记、“已显示多少条 / 大致位置” */
-function updateChrome(v) {
+function updateChrome(v, quiet = false) {
   if (!v.nodes.length) return;
   const b = box();
   const top = b.getBoundingClientRect().top;
@@ -392,7 +521,8 @@ function updateChrome(v) {
     const mid = (lo + hi) >> 1;
     if (v.nodes[mid].getBoundingClientRect().bottom > top + 1) hi = mid; else lo = mid + 1;
   }
-  showPill(dayLabel(dayKey(v.nodes[lo].dataset.ts)));
+  // 刚打开 / 刚跳转时不弹日期标签（屏幕上本来就看得到日期），只有滚动时才提示
+  if (!quiet) showPill(dayLabel(dayKey(v.nodes[lo].dataset.ts)));
   const before = v.count - v.loaded + lo;                     // 这条消息前面还有多少条
   const frac = v.count ? before / v.count : 0;
   $('#tl-marker').style.top = `${(frac * 100).toFixed(2)}%`;
@@ -465,7 +595,7 @@ async function loadDays(v) {
     const data = await api('days', { name: state.account, chat: v.chatToken });
     v.days = data.days;
     v.tlDirty = true;
-    if (cur === v) { drawTimeline(v); updateChrome(v); }
+    if (cur === v) { drawTimeline(v); updateChrome(v, true); }
   } catch (e) { /* 时间轴只是辅助显示，取不到日期不影响看消息 */ }
 }
 
@@ -532,7 +662,7 @@ function renderMessage(m, v) {
     return n;
   }
   const me = !!m.is_send;
-  const who = me ? '' : (m.sender_name || m.sender);
+  const who = me ? '我' : (m.sender_name || m.sender);
   const node = el(`<div class="msg${me ? ' me' : ''}"><img class="avatar" src="${avatarUrl(state.account, m.sender)}" loading="lazy" alt="">
       <div class="body"><div class="meta"><span class="who${me ? ' me' : ''}">${esc(who)}</span><time>${fullTime(m.time)}</time></div><div class="bubble"></div></div></div>`);
   const b = node.querySelector('.bubble');
@@ -618,7 +748,7 @@ function updatePicked() {
 
 async function loadExportList() {
   const list = $('#export-list');
-  list.innerHTML = '<div class="empty small">正在加载会话列表…</div>';
+  list.innerHTML = skeleton(6, 'sk-row thin');
   try {
     const data = await api('sessions', { name: state.account, limit: 100000 });
     state.exportSessions = data.sessions;
@@ -648,13 +778,18 @@ async function loadExportList() {
 function renderExportList(q = '') {
   const list = $('#export-list');
   const all = $('#export-all').checked;
-  const key = (q || '').trim().toLowerCase();
+  const key = (q || '').trim();
   const picked = pickedSet();
   const counts = state.exportCounts || {};
-  const items = (state.exportSessions || []).filter((s) => !key || s.name.toLowerCase().includes(key) || s.username.toLowerCase().includes(key));
-  list.innerHTML = '';
+  const all2 = state.exportSessions || [];
+  renderChips('#export-chips', countCats(all2, key), state.exportCat, (cat) => {
+    state.exportCat = cat;
+    renderExportList($('#export-search').value);
+  });
+  const items = filterSessions(all2, state.exportCat, key);
+  list.replaceChildren();
   if (!items.length) {
-    list.innerHTML = `<div class="empty small">${state.exportSessions ? '没有匹配的会话' : '会话列表还没有加载'}</div>`;
+    list.innerHTML = `<div class="empty small">${state.exportSessions ? '没有匹配的会话，换个关键词或分类试试' : '会话列表还没有加载'}</div>`;
     updatePicked();
     return;
   }
@@ -662,8 +797,9 @@ function renderExportList(q = '') {
   for (const s of items) {
     const checked = all || picked.has(s.username);
     const c = counts[s.username];
+    const tag = KIND_TAG[s.kind] || (s.is_group ? KIND_TAG.group : null);
     frag.appendChild(el(`<label class="pick" data-u="${esc(s.username)}"><input type="checkbox" value="${esc(s.username)}" ${checked ? 'checked' : ''} ${exportBusy ? 'disabled' : ''}>
-      <span class="pn" title="${esc(s.username)}">${esc(s.name)}</span>${s.is_group ? '<span class="tag">群</span>' : ''}
+      <span class="pn" title="${esc(s.username)}">${hl(s.name, key)}</span>${tag ? `<span class="tag ${tag.c}">${tag.t}</span>` : ''}
       <span class="pc">${c ? c.toLocaleString() + ' 条' : ''}</span></label>`));
   }
   list.appendChild(frag);
@@ -678,7 +814,7 @@ function setExportBusy(on) {
   btn.textContent = on ? '正在导出…' : '开始导出';
   $('#export-lock').hidden = !on;
   // 导出期间锁定表单，避免中途改设置造成误解
-  document.querySelectorAll('#export-list input, #export-all, #export-search, #export-format, #export-start, #export-end, #export-media, #export-dir')
+  document.querySelectorAll('#export-list input, #export-all, #export-search, #export-format, #export-start, #export-end, #export-media, #export-dir, #export-chips .chip, #export-select-visible, #export-clear')
     .forEach((n) => { n.disabled = on; });
   $('#export-log-card').classList.toggle('running', on);
 }
@@ -757,7 +893,24 @@ async function resumeExport() {
 }
 
 function bindExport() {
-  $('#export-search').addEventListener('input', () => renderExportList($('#export-search').value));
+  $('#export-search').addEventListener('input', debounce(() => renderExportList($('#export-search').value), 120));
+  // 把当前筛选出来的（某个分类 / 搜索结果）全部勾上，或全部取消
+  $('#export-select-visible').addEventListener('click', () => {
+    const items = filterSessions(state.exportSessions || [], state.exportCat, $('#export-search').value);
+    if (!items.length) { toast('当前筛选下没有会话', 'warn'); return; }
+    $('#export-all').checked = false;
+    const picked = pickedSet();
+    const allPicked = items.every((s) => picked.has(s.username));
+    for (const s of items) { if (allPicked) picked.delete(s.username); else picked.add(s.username); }
+    renderExportList($('#export-search').value);
+    toast(allPicked ? `已取消勾选这 ${items.length} 个会话` : `已勾选这 ${items.length} 个会话`, 'info');
+  });
+  $('#export-clear').addEventListener('click', () => {
+    $('#export-all').checked = false;
+    pickedSet().clear();
+    renderExportList($('#export-search').value);
+    toast('已清空选择', 'info');
+  });
   $('#export-all').addEventListener('change', () => {
     if (!$('#export-all').checked) {
       // 取消“全部会话”：从空选择开始，接下来勾选哪个就导出哪个

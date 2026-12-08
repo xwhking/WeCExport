@@ -183,6 +183,36 @@ def _summary_text(summary: str, last_type: int) -> str:
 
 
 # ---------------------------------------------------------------
+# 会话分类
+# ---------------------------------------------------------------
+# 微信内置的功能号 / 系统账号：既不是好友，也不算公众号，单独归到“其他”
+SYSTEM_USERNAMES = {
+    "filehelper", "weixin", "weixin_notify", "qqmail", "qqsafe", "notifymessage",
+    "notification_message", "notification_messages", "newsapp", "fmessage", "medianote",
+    "floatbottle", "qmessage", "tmessage", "brandsessionholder", "brandservicesessionholder",
+    "shake", "bottle", "email", "linkedin", "wechat_id_verify",
+}
+
+# 分类结果 -> 前端顶部的大类（单聊 / 群聊 / 公众号 / 企业微信 / 其他）
+KIND_GROUP = "group"        # 群聊：username 以 @chatroom 结尾，contact.local_type=2
+KIND_FRIEND = "friend"      # 单聊·好友：contact.local_type=1 或 3
+KIND_STRANGER = "stranger"  # 单聊·非好友：联系人表里没有，或 local_type=0
+KIND_OFFICIAL = "official"  # 公众号 / 服务号：gh_ 开头、在 biz_info 里，或 verify_flag≠0
+KIND_WECOM = "wecom"        # 企业微信：@openim / @qy_u 结尾，或 ww_ 开头
+KIND_SYSTEM = "system"      # 系统与功能号：文件传输助手、微信团队、服务通知等
+
+KIND_CATEGORIES = {
+    KIND_FRIEND: "chat", KIND_STRANGER: "chat", KIND_GROUP: "group",
+    KIND_OFFICIAL: "official", KIND_WECOM: "wecom", KIND_SYSTEM: "other",
+}
+
+
+def kind_category(kind: str) -> str:
+    """把细分类型归到界面上的大类。"""
+    return KIND_CATEGORIES.get(kind, "other")
+
+
+# ---------------------------------------------------------------
 class Store:
     def __init__(self, name: str, decrypted_dir: str, media_dir: str):
         self.name = name
@@ -206,6 +236,8 @@ class Store:
         self._table_cache: dict[str, tuple[tuple, dict]] = {}
         self._name_cache: dict[str, tuple[tuple, dict]] = {}
         self._contacts: dict | None = None
+        self._biz: set[str] | None = None
+        self._strangers: set[str] | None = None
         self._self_wxid = ""
         self._counts: dict[str, tuple[tuple, int]] = {}
         self._days: dict[str, tuple[tuple, list]] = {}
@@ -272,21 +304,105 @@ class Store:
         if self._contacts is not None:
             return self._contacts
         info: dict[str, dict] = {}
+        # 老版本数据库可能没有 verify_flag 列：先按完整字段读，失败再退回基础字段
+        for sql, with_verify in (
+            ("SELECT username, remark, nick_name, alias, local_type, verify_flag FROM contact", True),
+            ("SELECT username, remark, nick_name, alias, local_type FROM contact", False),
+        ):
+            try:
+                conn = _connect(self.contact_db)
+                try:
+                    for row in conn.execute(sql):
+                        username, remark, nick, alias, local_type = row[:5]
+                        verify = row[5] if with_verify else 0
+                        if not username:
+                            continue
+                        info[username] = {"remark": remark or "", "nick": nick or "", "alias": alias or "",
+                                          "type": int(local_type or 0), "verify": int(verify or 0)}
+                finally:
+                    conn.close()
+                break
+            except (sqlite3.Error, OSError):
+                info.clear()
+        self._contacts = info
+        return info
+
+    def _username_set(self, table: str) -> set[str]:
+        """读取 contact.db 里某张表的 username 集合（表不存在时返回空集）。"""
+        out: set[str] = set()
         try:
             conn = _connect(self.contact_db)
             try:
-                for username, remark, nick, alias, local_type in conn.execute(
-                        "SELECT username, remark, nick_name, alias, local_type FROM contact"):
-                    if not username:
-                        continue
-                    info[username] = {"remark": remark or "", "nick": nick or "", "alias": alias or "",
-                                      "type": int(local_type or 0)}
+                cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info([{table}])")}
+                if "username" not in cols:
+                    return out
+                for (u,) in conn.execute(f"SELECT username FROM [{table}]"):
+                    if u:
+                        out.add(str(u))
             finally:
                 conn.close()
         except (sqlite3.Error, OSError):
             pass
-        self._contacts = info
-        return info
+        return out
+
+    def biz_usernames(self) -> set[str]:
+        """公众号 / 服务号的扩展信息表：能进这张表的账号都是官方账号。"""
+        if self._biz is None:
+            self._biz = self._username_set("biz_info")
+        return self._biz
+
+    def stranger_usernames(self) -> set[str]:
+        """非好友表：出现在这里、却不在 contact 里的账号，是没加过好友的对话方。"""
+        if self._strangers is None:
+            self._strangers = self._username_set("stranger")
+        return self._strangers
+
+    def session_kind(self, username: str) -> str:
+        """判断一个会话属于哪一类（群聊 / 好友 / 非好友 / 公众号 / 企业微信 / 系统）。
+
+        判定顺序按“最不容易误判”的排：先看 username 的固定后缀，再看系统白名单，
+        最后才用 contact 表里的字段（local_type / verify_flag）和 biz_info 表。
+        """
+        u = username or ""
+        low = u.lower()
+        if low.endswith("@chatroom"):
+            return KIND_GROUP
+        if low.endswith("@openim") or low.endswith("@qy_u") or low.startswith("ww_"):
+            return KIND_WECOM
+        if low in SYSTEM_USERNAMES or u.startswith("@"):
+            return KIND_SYSTEM
+        c = self.contacts().get(u)
+        is_biz = low.startswith("gh_") or u in self.biz_usernames()
+        if c is not None:
+            # verify_flag≠0 表示“需要验证的官方账号”，配合 biz_info / gh_ 前缀一起判断公众号
+            if is_biz or c["verify"] or c["type"] == 4:
+                return KIND_OFFICIAL
+            if c["type"] in (1, 3):
+                return KIND_FRIEND
+            return KIND_STRANGER
+        if is_biz:
+            return KIND_OFFICIAL
+        return KIND_STRANGER
+
+    def kind_counts(self) -> dict[str, int]:
+        """统计每个大类有多少个会话（给界面上的分类标签显示数量用）。"""
+        counts: dict[str, int] = {}
+        try:
+            conn = _connect(self.session_db)
+            try:
+                rows = conn.execute(
+                    "SELECT username FROM SessionTable WHERE is_hidden=0 AND username IS NOT NULL AND username<>''"
+                ).fetchall()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return counts
+        for (username,) in rows:
+            if not username or str(username).startswith("@"):
+                continue
+            cat = kind_category(self.session_kind(username))
+            counts[cat] = counts.get(cat, 0) + 1
+        return counts
 
     def display_name(self, username: str) -> str:
         c = self.contacts().get(username)
@@ -354,7 +470,12 @@ class Store:
         return _as_bytes(row[0]) if row and row[0] else None
 
     # ---- 会话 ----
-    def sessions(self, q: str = "", limit: int = 500, offset: int = 0) -> list[dict]:
+    def sessions(self, q: str = "", limit: int = 500, offset: int = 0, kind: str = "") -> list[dict]:
+        """会话列表（按最后一条消息的时间倒序）。
+
+        q：按备注 / 昵称 / 微信号 / 别名 / 最后一条消息的摘要模糊匹配；
+        kind：只返回某个大类（chat / group / official / wecom / other），留空返回全部。
+        """
         out: list[dict] = []
         try:
             conn = _connect(self.session_db)
@@ -368,15 +489,25 @@ class Store:
         except (sqlite3.Error, OSError):
             return out
         q = (q or "").strip().lower()
+        want = (kind or "").strip().lower()
+        contacts = self.contacts()
         for username, summary, ts, last_type, unread, _sort in rows:
             if not username or username.startswith("@"):
                 continue
             name = self.display_name(username)
-            if q and q not in name.lower() and q not in (username or "").lower():
+            text = _summary_text(summary or "", last_type)
+            if q:
+                alias = (contacts.get(username) or {}).get("alias", "")
+                haystack = " ".join((name, username, alias, text)).lower()
+                if q not in haystack:
+                    continue
+            k = self.session_kind(username)
+            if want and kind_category(k) != want:
                 continue
-            out.append({"username": username, "name": name, "summary": _summary_text(summary or "", last_type),
+            out.append({"username": username, "name": name, "summary": text,
                         "time": int(ts or 0), "unread": int(unread or 0),
-                        "is_group": username.endswith("@chatroom")})
+                        "is_group": username.endswith("@chatroom"),
+                        "kind": k, "category": kind_category(k)})
         return out[offset: offset + limit]
 
     def session_count(self) -> int:

@@ -31,5 +31,7 @@ desktop.ini
 
 # ---- 本地临时文件 ----
 _demo/
+_wcverify/
+edge_headless_profile/
 *.log
 *.tmp

@@ -492,7 +492,7 @@ def scan_memory_keys(db_dir: str) -> dict[str, str]:
     if not key_map and not opened:
         raise KeyError_(
             f"检测到 {len(pids)} 个微信进程，但都没有读取内存的权限。"
-            "请关闭本软件，右键“启动.bat”选择“以管理员身份运行”，再点“解密”。"
+            "请关闭本软件，改用“以管理员身份运行”的命令行重新执行 python app.py，再点“解密”。"
             "如果仍然失败，可以在“手动输入数据库密钥”里填入已有的密钥。")
     if not key_map:
         raise KeyError_(
