@@ -81,6 +81,8 @@ main{flex:1;min-height:0;min-width:0;overflow:auto;overflow-x:hidden}
 .hint{color:var(--sub);font-size:12px;margin:8px 0 0;line-height:1.7}
 .empty{color:var(--mute);text-align:center;margin-top:56px;font-size:13px}
 .empty.small{margin:24px 0}
+.feed .empty{color:var(--text-2);font-size:15px;font-weight:600;line-height:1.9;margin:84px auto 0;max-width:560px}
+.feed .empty .empty-sub{color:var(--mute);font-size:13px;font-weight:400}
 
 /* ---------------- 表单 ---------------- */
 label{display:block;margin:10px 0}

@@ -14,7 +14,7 @@ from html import escape as _esc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config, exporter, imagekey, jobs, resolve, service
-from .store import Store, fmt_time, resolve_base, self_profile
+from .store import Store, avatar_cache_dir, fetch_avatar, fmt_time, resolve_base, self_profile
 
 mimetypes.add_type("image/webp", ".webp")
 
@@ -74,7 +74,7 @@ class App:
         media_dir = entry.get("media_dir") or media_dir
         keys = service.load_saved(name)
         decrypted = os.path.exists(os.path.join(dec_dir, "session", "session.db"))
-        prof = self.profile(name, dec_dir) if decrypted else {"avatar": None, "nickname": ""}
+        prof = self.profile(name, dec_dir) if decrypted else {"avatar": None, "nickname": "", "url": ""}
         return {
             "name": name, "type": kind, "db_dir": db_dir, "media_dir": media_dir,
             "decrypted_dir": dec_dir,
@@ -83,7 +83,7 @@ class App:
             "image_key": bool(keys.get("image_aes")),
             "media_exists": bool(media_dir) and os.path.isdir(media_dir),
             "nickname": prof["nickname"],
-            "has_avatar": bool(prof["avatar"]),
+            "has_avatar": bool(prof["avatar"] or prof.get("url")),
         }
 
     def profile(self, name: str, dec_dir: str) -> dict:
@@ -447,7 +447,9 @@ class Handler(BaseHTTPRequestHandler):
             data = st.avatar(q.get("u", ""))
             if data:
                 return self._bytes(data, "image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
-            return self._bytes(_PLACEHOLDER_AVATAR, "image/svg+xml")
+            # 本地头像库和联网地址都没有：用显示名的首字符生成占位图，至少能看出是哪个账号
+            return self._bytes(_letter_avatar(st.display_name(q.get("u", "")) or q.get("u", "")),
+                                "image/svg+xml", cache="max-age=60")
         if method == "GET" and path == "/api/media":
             if not st.media:
                 raise ValueError("未找到媒体目录")
@@ -480,7 +482,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 账号头像 ----
     def _account_avatar(self, name: str) -> None:
         info = next((a for a in STATE.accounts() if a["name"] == name), None)
-        data = STATE.profile(name, info["decrypted_dir"])["avatar"] if info else None
+        prof = STATE.profile(name, info["decrypted_dir"]) if info else {"avatar": None, "url": ""}
+        data = prof["avatar"] or (fetch_avatar(prof.get("url", ""), avatar_cache_dir()) if prof.get("url") else None)
         if data:
             # 不缓存：账号刚解密完时头像会从占位图变成真实头像
             return self._bytes(data, "image/png" if data[:4] == b"\x89PNG" else "image/jpeg", cache="no-store")

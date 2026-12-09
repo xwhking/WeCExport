@@ -350,10 +350,18 @@ async function openChat(username, name) {
     updateChrome(v, true);
     return;
   }
+  // 换会话时先把上一条会话的条数清掉，否则新会话没消息时会顶着旧数字
+  setText('#chat-count', '加载中…');
+  setText('#chat-pos', '');
+  $('#tl-marker').style.top = '0%';
   scrollTo(0);
   setStatus(statusTop, '正在加载…');
   await loadPage(v, { latest: true });
-  if (cur === v) { scrollTo(box().scrollHeight); updateChrome(v, true); setStatus(statusTop, v.eofOld ? '已经是最早的消息' : ''); }
+  if (cur === v) {
+    scrollTo(box().scrollHeight);
+    updateChrome(v, true);
+    setStatus(statusTop, v.nodes.length && v.eofOld ? '已经是最早的消息' : '');
+  }
 }
 
 /* 向服务器取一页消息。opts: {latest} 从最新一条开始；{before} 更早；{after} 更新；{at} 从某一天开始 */
@@ -513,7 +521,17 @@ function showPill(text) {
 
 /* 更新：顶部日期标签、时间轴上的位置标记、“已显示多少条 / 大致位置” */
 function updateChrome(v, quiet = false) {
-  if (!v.nodes.length) return;
+  if (!v.nodes.length) {
+    // 这个会话在数据库里没有消息：把条数写清楚，并给一句说明，别让界面空着、也别留着上一条会话的数字
+    setText('#chat-count', `共 ${(v.count || 0).toLocaleString()} 条`);
+    setText('#chat-pos', v.count ? '' : '数据库里没有这个会话的消息记录');
+    $('#tl-marker').style.top = '0%';
+    $('#chat-latest').disabled = true;
+    if (!v.feed.querySelector('.empty')) {
+      v.feed.appendChild(el('<div class="empty">这个会话在数据库里没有消息记录<br><span class="empty-sub">可能是空会话，或消息还没同步到这台电脑</span></div>'));
+    }
+    return;
+  }
   const b = box();
   const top = b.getBoundingClientRect().top;
   let lo = 0, hi = v.nodes.length - 1;

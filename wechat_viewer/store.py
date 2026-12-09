@@ -201,7 +201,7 @@ def self_profile(decrypted_dir: str, name: str) -> dict:
 
     不碰消息库，所以很快；账号还没解密时返回空值，界面用占位头像。
     """
-    out: dict = {"avatar": None, "nickname": ""}
+    out: dict = {"avatar": None, "nickname": "", "url": ""}
     base = resolve_base(decrypted_dir)
     if not base or not os.path.isdir(base):
         return out
@@ -227,16 +227,76 @@ def self_profile(decrypted_dir: str, name: str) -> dict:
         try:
             conn = _connect(contact)
             try:
+                cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(contact)")}
+                url_cols = [c for c in ("small_head_url", "big_head_url") if c in cols]
+                sql = "SELECT nick_name, remark" + "".join(f", [{c}]" for c in url_cols) + " FROM contact WHERE username=?"
                 for u in cands:
-                    row = conn.execute("SELECT nick_name, remark FROM contact WHERE username=?", (u,)).fetchone()
+                    row = conn.execute(sql, (u,)).fetchone()
                     if row:
                         out["nickname"] = str(row[0] or row[1] or "").strip()
+                        out["url"] = next((str(v) for v in row[2:] if v), "")
                         break
             finally:
                 conn.close()
         except (sqlite3.Error, OSError):
             pass
     return out
+
+
+def _looks_like_image(data: bytes) -> bool:
+    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or data[:6] in (b"GIF87a", b"GIF89a") or data[:4] == b"RIFF")
+
+
+_AVATAR_MEM: dict[str, bytes] = {}
+
+
+def fetch_avatar(url: str, cache_dir: str = "") -> bytes | None:
+    """按联系人表里记录的头像地址联网下载一张头像（本地头像库没有时用）。
+
+    下载结果会缓存到内存和 cache_dir，下次不用再联网。只下载图片，不上传任何数据。
+    """
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    key = hashlib.md5(url.encode("utf-8")).hexdigest()
+    hit = _AVATAR_MEM.get(key)
+    if hit:
+        return hit
+    path = os.path.join(cache_dir, key) if cache_dir else ""
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            if _looks_like_image(data):
+                _AVATAR_MEM[key] = data
+                return data
+        except OSError:
+            pass
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:  # noqa: S310 —— 地址来自本机数据库，且已限定 http(s)
+            data = r.read(3_000_000)
+    except Exception:  # noqa: BLE001 —— 网络不通、超时、地址失效都当作“没有头像”
+        return None
+    if not _looks_like_image(data):
+        return None
+    _AVATAR_MEM[key] = data
+    if path:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError:
+            pass
+    return data
+
+
+def avatar_cache_dir() -> str:
+    from . import config
+
+    return os.path.join(config.DATA_DIR, "cache", "avatars")
 
 
 def _summary_text(summary: str, last_type: int) -> str:
@@ -293,8 +353,11 @@ class Store:
         self.contact_db = os.path.join(base, "contact", "contact.db")
         self.head_db = os.path.join(base, "head_image", "head_image.db")
         msg_dir = os.path.join(base, "message")
+        # 公众号 / 服务号 / 企业微信的消息表在 biz_message_N.db 里，普通会话在 message_N.db 里，
+        # 两类都要读，否则 200 多个公众号会话会一片空白。
         self.message_dbs = sorted(
-            os.path.join(msg_dir, n) for n in os.listdir(msg_dir) if re.fullmatch(r"message_\d+\.db", n)) \
+            os.path.join(msg_dir, n) for n in os.listdir(msg_dir)
+            if re.fullmatch(r"(?:biz_)?message_\d+\.db", n)) \
             if os.path.isdir(msg_dir) else []
         self.voice_dbs = sorted(
             os.path.join(msg_dir, n) for n in os.listdir(msg_dir) if re.fullmatch(r"media_\d+\.db", n)) \
@@ -305,6 +368,8 @@ class Store:
         self._contacts: dict | None = None
         self._biz: set[str] | None = None
         self._strangers: set[str] | None = None
+        self._avatar_urls: dict[str, str] | None = None
+        self._col_cache: dict[tuple[str, str], list[str]] = {}
         self._self_wxid = ""
         self._counts: dict[str, tuple[tuple, int]] = {}
         self._days: dict[str, tuple[tuple, list]] = {}
@@ -523,6 +588,14 @@ class Store:
         return self._self_wxid
 
     def avatar(self, username: str) -> bytes | None:
+        """头像：先查本地头像库；没有就按联系人表里记录的地址联网获取。"""
+        data = self._local_avatar(username)
+        if data:
+            return data
+        url = self.contact_avatar_url(username)
+        return fetch_avatar(url, avatar_cache_dir()) if url else None
+
+    def _local_avatar(self, username: str) -> bytes | None:
         if not os.path.exists(self.head_db):
             return None
         try:
@@ -535,6 +608,28 @@ class Store:
         except sqlite3.Error:
             return None
         return _as_bytes(row[0]) if row and row[0] else None
+
+    def contact_avatar_url(self, username: str) -> str:
+        """联系人表里记录的头像地址（本地头像库里没有这个账号时用它联网获取）。"""
+        if self._avatar_urls is None:
+            urls: dict[str, str] = {}
+            try:
+                conn = _connect(self.contact_db)
+                try:
+                    cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(contact)")}
+                    picks = [c for c in ("small_head_url", "big_head_url") if c in cols]
+                    if "username" in cols and picks:
+                        sql = "SELECT username, " + ", ".join(f"[{c}]" for c in picks) + " FROM contact"
+                        for row in conn.execute(sql):
+                            if not row[0]:
+                                continue
+                            urls[str(row[0])] = next((str(v) for v in row[1:] if v), "")
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                pass
+            self._avatar_urls = urls
+        return self._avatar_urls.get(username, "")
 
     # ---- 会话 ----
     def sessions(self, q: str = "", limit: int = 500, offset: int = 0, kind: str = "") -> list[dict]:
@@ -663,24 +758,52 @@ class Store:
         return out
 
     # ---- 消息 ----
-    _COLS = ("local_id, server_id, local_type, create_time, real_sender_id, message_content, "
-             "compress_content, packed_info_data, WCDB_CT_message_content")
+    _COL_NAMES = ["local_id", "server_id", "local_type", "create_time", "real_sender_id", "message_content",
+                  "compress_content", "packed_info_data", "WCDB_CT_message_content"]
+    _COLS = ", ".join(_COL_NAMES)
 
     def _query(self, username: str, where: str, params: list, order: str, limit: int | None):
         db = self.table_db(self.msg_table(username))
         if not db:
             return []
-        sql = f"SELECT {self._COLS} FROM [{self.msg_table(username)}] {where} {order}"
+        table = self.msg_table(username)
+        # 不同版本的库字段不完全一样（公众号 / 企业微信的 biz 库尤其如此）：
+        # 只取这张表真正有的列，缺的列补 None，返回顺序始终与 _COLS 一致。
+        cols = self._select_cols(db, table)
+        if not cols:
+            return []
+        sql = f"SELECT {', '.join(f'[{c}]' for c in cols)} FROM [{table}] {where} {order}"
         if limit:
             sql += f" LIMIT {int(limit)}"
         try:
             conn = _connect(db, binary=True)
             try:
-                return conn.execute(sql, params).fetchall()
+                rows = conn.execute(sql, params).fetchall()
             finally:
                 conn.close()
         except sqlite3.Error:
             return []
+        if len(cols) == len(self._COL_NAMES):
+            return rows
+        idx = {c: i for i, c in enumerate(cols)}
+        return [tuple(r[idx[c]] if c in idx else None for c in self._COL_NAMES) for r in rows]
+
+    def _select_cols(self, db: str, table: str) -> list[str]:
+        key = (db, table.lower())
+        hit = self._col_cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            conn = _connect(db)
+            try:
+                have = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info([{table}])")}
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            have = set()
+        cols = [c for c in self._COL_NAMES if c.lower() in have]
+        self._col_cache[key] = cols
+        return cols
 
     def _rows_to_messages(self, username: str, db_of: dict, rows: list) -> list[dict]:
         out = []
