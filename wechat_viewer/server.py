@@ -9,10 +9,12 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
+from html import escape as _esc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config, exporter, imagekey, jobs, resolve, service
-from .store import Store, fmt_time
+from .store import Store, fmt_time, resolve_base, self_profile
 
 mimetypes.add_type("image/webp", ".webp")
 
@@ -23,6 +25,7 @@ class App:
     def __init__(self):
         self.lock = threading.RLock()
         self._stores: dict[str, Store] = {}
+        self._profiles: dict[tuple[str, str], tuple[tuple, dict]] = {}
 
     # ---- 配置 ----
     def cfg(self) -> dict:
@@ -70,14 +73,31 @@ class App:
         dec_dir = entry.get("decrypted_dir") or (service.decrypted_dir_of(name) if kind == "wechat" else db_dir)
         media_dir = entry.get("media_dir") or media_dir
         keys = service.load_saved(name)
+        decrypted = os.path.exists(os.path.join(dec_dir, "session", "session.db"))
+        prof = self.profile(name, dec_dir) if decrypted else {"avatar": None, "nickname": ""}
         return {
             "name": name, "type": kind, "db_dir": db_dir, "media_dir": media_dir,
             "decrypted_dir": dec_dir,
-            "decrypted": os.path.exists(os.path.join(dec_dir, "session", "session.db")),
+            "decrypted": decrypted,
             "has_key": bool(keys.get("db_keys")),
             "image_key": bool(keys.get("image_aes")),
             "media_exists": bool(media_dir) and os.path.isdir(media_dir),
+            "nickname": prof["nickname"],
+            "has_avatar": bool(prof["avatar"]),
         }
+
+    def profile(self, name: str, dec_dir: str) -> dict:
+        """号主自己的头像与昵称。数据库文件没变就复用上次的结果，不重复读。"""
+        base = resolve_base(dec_dir)
+        sig = tuple(_mtime(os.path.join(base, sub, f)) for sub, f in
+                    (("head_image", "head_image.db"), ("contact", "contact.db")))
+        key = (name, base)
+        hit = self._profiles.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        prof = self_profile(dec_dir, name)
+        self._profiles[key] = (sig, prof)
+        return prof
 
     def store(self, name: str) -> Store:
         with self.lock:
@@ -244,6 +264,13 @@ def normalize_db_dir(path: str) -> str:
     return path
 
 
+def _mtime(path: str) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _date(value: str | None, end: bool = False) -> int:
     if not value:
         return 0
@@ -285,14 +312,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _bytes(self, data: bytes, ctype: str, download: str = "") -> None:
+    def _bytes(self, data: bytes, ctype: str, download: str = "", cache: str = "max-age=3600") -> None:
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         if download:
             quoted = urllib.parse.quote(download)
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quoted}")
-        self.send_header("Cache-Control", "max-age=3600")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
 
@@ -367,6 +394,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._open_folder(self._body().get("path", "")))
         if method == "GET" and path == "/api/health":
             return self._json({"ok": True})
+        if method == "GET" and path == "/api/account_avatar":
+            # 账号自己的头像：不需要已解密也能调用（没解密时给占位图）
+            return self._account_avatar(q.get("name", ""))
         # 以下接口需要已解密的账号
         name = q.get("name") or app.status()["last_account"]
         st = app.store(name)
@@ -446,6 +476,15 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read()
             return self._bytes(data, "application/octet-stream", os.path.basename(rel))
         return self._json({"error": "接口不存在"}, 404)
+
+    # ---- 账号头像 ----
+    def _account_avatar(self, name: str) -> None:
+        info = next((a for a in STATE.accounts() if a["name"] == name), None)
+        data = STATE.profile(name, info["decrypted_dir"])["avatar"] if info else None
+        if data:
+            # 不缓存：账号刚解密完时头像会从占位图变成真实头像
+            return self._bytes(data, "image/png" if data[:4] == b"\x89PNG" else "image/jpeg", cache="no-store")
+        return self._bytes(_letter_avatar(name), "image/svg+xml", cache="no-store")
 
     # ---- 表情 ----
     def _emoticon(self, st, q: dict) -> None:
@@ -544,6 +583,19 @@ def _mime(ext: str) -> str:
 _PLACEHOLDER_AVATAR = (b'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" '
                       b'rx="6" fill="#c9c9c9"/><text x="32" y="42" font-size="30" text-anchor="middle" '
                       b'fill="#fff" font-family="sans-serif">W</text></svg>')
+
+
+def _letter_avatar(name: str) -> bytes:
+    """没有头像时的占位图：按账号名取一个固定颜色，中间放一个字符，方便区分是哪几个账号。"""
+    text = (name or "").strip()
+    body = text[5:] if text.lower().startswith("wxid_") else text   # 账号名都是 wxid_ 开头，取后面更有区分度
+    ch = (body[:1] or text[:1] or "?").upper()
+    hue = zlib.crc32(text.encode("utf-8")) % 360 if text else 0
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">'
+           f'<rect width="64" height="64" rx="8" fill="hsl({hue},52%,52%)"/>'
+           f'<text x="32" y="43" font-size="30" text-anchor="middle" fill="#fff" '
+           f'font-family="sans-serif">{_esc(ch)}</text></svg>')
+    return svg.encode("utf-8")
 
 
 def serve(port: int = 0, open_browser: bool = True) -> None:

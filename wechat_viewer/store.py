@@ -172,6 +172,73 @@ def fmt_time(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts))) if ts else ""
 
 
+# ---------------------------------------------------------------
+# 账号自己的头像 / 昵称（数据与解密页用）
+# ---------------------------------------------------------------
+def resolve_base(decrypted_dir: str) -> str:
+    """兼容两种目录层级：<目录>/session/session.db 与 <目录>/db_storage/session/session.db。"""
+    if decrypted_dir and not os.path.exists(os.path.join(decrypted_dir, "session", "session.db")) \
+            and os.path.isdir(os.path.join(decrypted_dir, "db_storage")):
+        return os.path.join(decrypted_dir, "db_storage")
+    return decrypted_dir or ""
+
+
+def self_usernames(name: str) -> list[str]:
+    """号主自己的 username 候选。
+
+    账号目录名形如 wxid_xxx_yyyy（后面 4 位是本机生成的后缀），而数据库里存的 username 是不带后缀的
+    wxid_xxx，所以两种写法都要试一遍。
+    """
+    out = [name or ""]
+    m = re.match(r"^(wxid_[0-9A-Za-z]+)_[0-9a-f]{4}$", name or "")
+    if m and m.group(1) not in out:
+        out.append(m.group(1))
+    return [u for u in out if u]
+
+
+def self_profile(decrypted_dir: str, name: str) -> dict:
+    """只读头像库和联系人库，取号主自己的头像与昵称。
+
+    不碰消息库，所以很快；账号还没解密时返回空值，界面用占位头像。
+    """
+    out: dict = {"avatar": None, "nickname": ""}
+    base = resolve_base(decrypted_dir)
+    if not base or not os.path.isdir(base):
+        return out
+    cands = self_usernames(name)
+    head = os.path.join(base, "head_image", "head_image.db")
+    if os.path.exists(head):
+        try:
+            conn = _connect(head)
+            try:
+                for u in cands:
+                    row = conn.execute(
+                        "SELECT image_buffer FROM head_image WHERE username=? ORDER BY update_time DESC LIMIT 1",
+                        (u,)).fetchone()
+                    if row and row[0]:
+                        out["avatar"] = _as_bytes(row[0])
+                        break
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+    contact = os.path.join(base, "contact", "contact.db")
+    if os.path.exists(contact):
+        try:
+            conn = _connect(contact)
+            try:
+                for u in cands:
+                    row = conn.execute("SELECT nick_name, remark FROM contact WHERE username=?", (u,)).fetchone()
+                    if row:
+                        out["nickname"] = str(row[0] or row[1] or "").strip()
+                        break
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+    return out
+
+
 def _summary_text(summary: str, last_type: int) -> str:
     t = int(last_type or 0) & 0xFFFFFFFF
     text = re.sub(r"^[^\n]{1,80}:\n", "", summary or "", count=1).replace("\r", "").replace("\n", " ").strip()

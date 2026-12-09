@@ -154,9 +154,8 @@ async function init() {
   state.status = st;
   $('#data-root').value = st.data_root;
   $('#export-dir').value = st.export_dir;
-  $('#account').innerHTML = st.accounts.map((a) => `<option value="${esc(a.name)}">${esc(a.name)}${a.decrypted ? '' : '（未解密）'}</option>`).join('') || '<option value="">（没有找到账号）</option>';
   state.account = st.last_account;
-  $('#account').value = state.account;
+  renderAccountSelect();
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
   $('#account').addEventListener('change', () => {
     state.account = $('#account').value;
@@ -217,7 +216,8 @@ function switchTab(name) {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'export' && !state.exportSessionsLoaded) loadExportList();
-  if (name === 'data') renderAccounts();
+  // 切到“数据与解密”时重新读一次账号状态：解密可能刚刚在后台完成
+  if (name === 'data') refreshStatus().catch(() => {});
 }
 
 /* ---------------- 会话列表 ---------------- */
@@ -939,6 +939,30 @@ function bindExport() {
 }
 
 /* ---------------- 数据与解密 ---------------- */
+/* 下拉框里的文字：有昵称就显示“昵称（wxid）”，没有就只显示账号名 */
+function accountLabel(a) {
+  const base = a.nickname ? `${a.nickname}（${a.name}）` : a.name;
+  return a.decrypted ? base : `${base}（未解密）`;
+}
+function renderAccountSelect() {
+  const st = state.status;
+  if (!st) return;
+  const sel = $('#account');
+  sel.innerHTML = st.accounts.map((a) => `<option value="${esc(a.name)}">${esc(accountLabel(a))}</option>`).join('') ||
+    '<option value="">（没有找到账号）</option>';
+  if (!st.accounts.some((a) => a.name === state.account)) state.account = st.last_account || '';
+  sel.value = state.account;
+}
+/* 只刷新账号状态（列表 + 下拉框），不重新加载会话 */
+async function refreshStatus() {
+  state.status = await api('status');
+  renderAccountSelect();
+  renderAccounts();
+  return state.status;
+}
+function accountAvatarUrl(a) {
+  return `/api/account_avatar?name=${enc(a.name)}&v=${a.has_avatar ? 1 : 0}`;
+}
 function renderAccounts() {
   const st = state.status;
   const table = $('#account-table');
@@ -949,7 +973,10 @@ function renderAccounts() {
   }
   table.innerHTML = '<tr><th>账号</th><th>来源</th><th>数据库</th><th>数据库密钥</th><th>图片密钥</th><th>操作</th></tr>' +
     st.accounts.map((a) => `<tr>
-      <td><code>${esc(a.name)}</code></td>
+      <td><div class="acc-cell">
+        <img class="acc-ava" src="${accountAvatarUrl(a)}" alt="" loading="lazy">
+        <div class="acc-meta"><code>${esc(a.name)}</code>${a.nickname ? `<span class="acc-nick">${esc(a.nickname)}</span>` : ''}</div>
+      </div></td>
       <td>${a.type === 'wechat' ? '微信目录' : '手动导入'}</td>
       <td>${a.decrypted ? '<span class="tag ok">已解密</span>' : '<span class="tag warn">未解密</span>'}</td>
       <td>${a.has_key ? '<span class="tag ok">已保存</span>' : '<span class="tag no">无</span>'}</td>
@@ -959,6 +986,8 @@ function renderAccounts() {
           <button class="ghost" data-act="use" data-name="${esc(a.name)}" ${a.decrypted ? '' : 'disabled'}>查看</button></td></tr>`).join('');
 }
 function bindData() {
+  // 页面切回来时（比如在别处解完密）重新读一次账号状态
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus().catch(() => {}); });
   $('#data-root-save').addEventListener('click', () => busy($('#data-root-save'), async () => {
     const path = $('#data-root').value.trim();
     if (!path) throw new Error('请先填写微信数据目录');
@@ -1030,14 +1059,15 @@ function bindData() {
   });
 }
 async function refresh() {
-  state.status = await api('status');
-  if (state.account !== state.status.last_account) {
+  const prev = state.account;
+  const st = await refreshStatus();
+  if (prev !== st.last_account) {
     state.exportSessions = null; state.exportSessionsLoaded = false; state.exportCounts = null; state.exportCountsFor = null;
     state.exportPicked = new Set();
   }
-  state.account = state.status.last_account;
+  state.account = st.last_account;
   $('#account').value = state.account;
-  renderAccounts(); loadSessions();
+  loadSessions();
 }
 
 /* ---------------- 任务轮询：进度条 + 统计 + 增量日志 ---------------- */
@@ -1104,12 +1134,16 @@ function pollJob(kind, boxId, onDone) {
   const card = $(`#${boxId}-log-card`);
   if (card) card.hidden = false;
   clearInterval(pollers[boxId]);
+  // 解密 / 密钥任务会改变账号状态：运行中定时刷新账号列表和下拉框，不用等任务结束
+  const live = kind === 'decrypt' || kind === 'imagekey';
+  let ticks = 0;
   const tick = async () => {
     try {
       const job = await api(`${kind}/status`);
       if (!job || job.status === 'none') {
         clearInterval(pollers[boxId]);
         if (card) card.hidden = true;
+        if (live) refreshStatus().catch(() => {});
         if (onDone) onDone({ status: 'none' });   // 让调用方解锁按钮等状态
         return;
       }
@@ -1122,11 +1156,11 @@ function pollJob(kind, boxId, onDone) {
       }
       renderJob(boxId, job);
       renderLog(boxId, job.logs || []);
+      if (live && job.status === 'running' && ++ticks % 3 === 0) refreshStatus().catch(() => {});
       if (job.status === 'done' || job.status === 'error') {
         clearInterval(pollers[boxId]);
-        if (job.status === 'done') {
-          try { state.status = await api('status'); renderAccounts(); loadSessions(); } catch (e) { /* 忽略 */ }
-        }
+        try { await refreshStatus(); loadSessions(); } catch (e) { /* 忽略 */ }
+        if (job.status === 'done' && kind === 'decrypt') toast('解密完成，账号列表已更新', 'ok');
         if (onDone) onDone(job);
       }
     } catch (e) { /* 页面刚刷新时任务接口偶发不可用，下一轮重试 */ }
