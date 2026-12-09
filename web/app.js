@@ -315,8 +315,8 @@ function viewOf(username, name) {
     username, name, isGroup: username.endsWith('@chatroom'),
     chatToken: btoa(unescape(encodeURIComponent(username))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
     feed: el('<div class="feed"></div>'), nodes: [], days: null,
-    oldest: 0, newest: 0, count: 0, loaded: 0, eofOld: false, eofNew: false,
-    busyOld: false, busyNew: false, gen: 0, scrollTop: 0,
+    oldest: '', newest: '', count: 0, loaded: 0, eofOld: false, eofNew: false,
+    busyOld: false, busyNew: false, daysBusy: false, gen: 0, scrollTop: 0,
   };
   views.set(username, v);
   if (views.size > KEEP_VIEWS) views.delete([...views.keys()][0]);   // 只保留最近打开的几个会话
@@ -364,12 +364,13 @@ async function openChat(username, name) {
   }
 }
 
-/* 向服务器取一页消息。opts: {latest} 从最新一条开始；{before} 更早；{after} 更新；{at} 从某一天开始 */
+/* 向服务器取一页消息。opts: {latest} 从最新一条开始；{before} 更早；{after} 更新；{at} 从某个时间点开始
+   分页用游标（"库序号:毫秒时间:行号"）而不是行号：同一个会话的消息分散在多个库里，各库的行号会重复。 */
 async function loadPage(v, opts) {
   const gen = v.gen;
   const params = { name: state.account, chat: v.chatToken, limit: opts.latest ? PAGE_FIRST : PAGE_MORE };
-  if (opts.before) params.before = v.oldest;
-  if (opts.after) params.after = v.newest;
+  if (opts.before && v.oldest) params.before = v.oldest;
+  if (opts.after && v.newest) params.after = v.newest;
   if (opts.at) params.at = opts.at;
   let data;
   try {
@@ -385,18 +386,19 @@ async function loadPage(v, opts) {
     v.feed.replaceChildren();
     v.nodes = [];
     v.loaded = 0;
-    v.oldest = v.newest = 0;
+    v.oldest = v.newest = '';
     v.eofOld = false;
     v.eofNew = !!opts.latest;
   }
+  if (msgs.length) v.feed.querySelector('.empty')?.remove();  // 有消息了，把“空会话”的提示撤掉
   const { frag, nodes } = build(v, msgs, opts.after ? 'append' : 'prepend');
   if (opts.after) v.feed.appendChild(frag);
   else v.feed.insertBefore(frag, v.feed.firstChild);
   if (opts.after) v.nodes.push(...nodes); else v.nodes.unshift(...nodes);
   v.loaded += nodes.length;
   if (msgs.length) {
-    v.oldest = v.oldest ? Math.min(v.oldest, msgs[0].id) : msgs[0].id;
-    v.newest = v.newest ? Math.max(v.newest, msgs[msgs.length - 1].id) : msgs[msgs.length - 1].id;
+    if (!opts.after) v.oldest = msgs[0].cur;                  // 这批里最旧的一条
+    if (opts.after || opts.latest || opts.at) v.newest = msgs[msgs.length - 1].cur;
   }
   const limit = params.limit;
   if (!opts.after && msgs.length < limit) v.eofOld = true;
@@ -476,14 +478,14 @@ async function jumpToLatest() {
 }
 
 async function jumpToDay(day) {
-  if (!cur) return;
+  if (!cur || !day) return;
   const v = cur;
   v.gen++;
   v.busyOld = v.busyNew = false;
   closeJumpMenu();
   scrollTo(0);
   setStatus(statusTop, '正在跳转…');
-  await loadPage(v, { at: day.id });
+  await loadPage(v, { at: day.ts });                          // 从这一天第一条消息的时间点开始
   if (cur !== v) return;
   scrollTo(0);                                                 // 这一天的第一条消息显示在最上面
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
@@ -608,13 +610,20 @@ function drawTimeline(v) {
   }
 }
 async function loadDays(v) {
-  if (v.days) return;
+  if (v.days || v.daysBusy) return;
+  v.daysBusy = true;
+  let pending = false;
   try {
     const data = await api('days', { name: state.account, chat: v.chatToken });
-    v.days = data.days;
+    if (data.pending) { pending = true; return; }             // 后台还在统计：过一会儿再来取
+    v.days = data.days || [];
     v.tlDirty = true;
     if (cur === v) { drawTimeline(v); updateChrome(v, true); }
   } catch (e) { /* 时间轴只是辅助显示，取不到日期不影响看消息 */ }
+  finally {
+    v.daysBusy = false;
+    if (pending) setTimeout(() => loadDays(v), 1200);
+  }
 }
 
 /* ---------------- 跳到日期 ---------------- */
@@ -725,7 +734,7 @@ function renderMessage(m, v) {
       vd.src = mediaUrl('media', { rel: info.video.mp4 });
     } else b.innerHTML = `<span class="note">[视频 ${m.duration}″ · ${esc(info.missing || '本地没有这个视频文件')}]</span>`;
   } else if (kind === 'voice') {
-    const a = el(`<audio src="/api/voice?name=${enc(state.account)}&chat=${v.chatToken}&id=${m.id}&t=${m.time}" controls preload="none"></audio>`);
+    const a = el(`<audio src="/api/voice?name=${enc(state.account)}&chat=${v.chatToken}&cur=${enc(m.cur || '')}&id=${m.id}&t=${m.time}" controls preload="none"></audio>`);
     a.addEventListener('error', () => a.replaceWith(el('<span class="note">[语音 · 本地没有这段语音]</span>')));
     if (m.transcript) b.appendChild(el(`<div class="quote">${esc(m.transcript)}</div>`));
     b.appendChild(a);
@@ -1127,8 +1136,13 @@ function renderLog(boxId, logs) {
 function renderJob(boxId, job) {
   const pct = Math.round((job.progress || 0) * 100);
   const bar = $(`#${boxId}-bar`);
-  if (bar) bar.style.width = `${pct}%`;
-  setText(`#${boxId}-pct`, `${pct}%`);
+  // 刚开始（还在提取密钥等没有进度可报的阶段）：整条蓝色来回流动，让人看得出“正在跑”
+  const waiting = job.status === 'running' && pct < 2;
+  if (bar) {
+    bar.style.width = waiting ? '100%' : `${pct}%`;
+    bar.parentElement.classList.toggle('indeterminate', waiting);
+  }
+  setText(`#${boxId}-pct`, waiting ? '…' : `${pct}%`);
   setText(`#${boxId}-step`, job.progress_text || (job.status === 'running' ? '处理中…' : (STATE_TEXT[job.status] || '')));
   const pill = $(`#${boxId}-state`);
   if (pill) { pill.textContent = STATE_TEXT[job.status] || '准备中'; pill.className = 'pill ' + job.status; }

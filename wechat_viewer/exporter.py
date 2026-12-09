@@ -61,6 +61,8 @@ class _Media:
         kind = msg.get("kind")
         if kind not in ("image", "gif", "emoji", "video", "voice", "file"):
             return out
+        # 同一个会话的消息分散在多个库里，各库的 local_id 会重复，文件名必须带上库序号
+        key = str(msg.get("cur") or msg.get("id", 0)).replace(":", "_")
         try:
             info = resolve.resolve(self.store, self.chat, msg)
         except Exception as e:  # noqa: BLE001
@@ -78,7 +80,7 @@ class _Media:
             except Exception as e:  # noqa: BLE001
                 got = None
             if got:
-                out["image"] = self._write(f"{msg['id']}_emoji", got[1], got[0])
+                out["image"] = self._write(f"{key}_emoji", got[1], got[0])
                 d = image_dims(got[0][:1_000_000])
                 if d:
                     out["w"], out["h"] = d
@@ -94,31 +96,31 @@ class _Media:
             if "image" in info:
                 data, ext = res.image_bytes(resolve.detoken(info["image"]["hd"]) if info["image"]["hd"] else None,
                                             resolve.detoken(info["image"]["thumb"]))
-                out["image"] = self._write(f"{msg['id']}_img", ext, data)
+                out["image"] = self._write(f"{key}_img", ext, data)
                 d = image_dims(data[:1_000_000])
                 if d:
                     out["w"], out["h"] = d
                 self.stats["image"] += 1
             elif "video" in info:
                 src = resolve.detoken(info["video"]["mp4"])
-                dst = os.path.join(self.dir, f"{msg['id']}_video{os.path.splitext(src)[1] or '.mp4'}")
+                dst = os.path.join(self.dir, f"{key}_video{os.path.splitext(src)[1] or '.mp4'}")
                 os.makedirs(self.dir, exist_ok=True)
                 shutil.copyfile(res.abs(src), dst)
                 out["video"] = "media/" + os.path.basename(dst)
                 if info["video"].get("poster"):
                     data, ext = res.resolve_path(resolve.detoken(info["video"]["poster"]))
-                    out["poster"] = self._write(f"{msg['id']}_poster", ext, data)
+                    out["poster"] = self._write(f"{key}_poster", ext, data)
                 self.stats["video"] += 1
             elif "voice" in info:
                 wav = self.store.voice_wav(self.chat, msg["id"], msg["time"])
                 if wav:
-                    out["voice"] = self._write(f"{msg['id']}_voice", "wav", wav)
+                    out["voice"] = self._write(f"{key}_voice", "wav", wav)
                     self.stats["voice"] += 1
                 else:
                     out["missing"] = "本地没有这段语音"
             elif "file" in info:
                 src = resolve.detoken(info["file"]["rel"])
-                dst = os.path.join(self.dir, f"{msg['id']}_file_{safe_name(os.path.basename(src), 80)}")
+                dst = os.path.join(self.dir, f"{key}_file_{safe_name(os.path.basename(src), 80)}")
                 os.makedirs(self.dir, exist_ok=True)
                 shutil.copyfile(res.abs(src), dst)
                 out["file"] = "media/" + os.path.basename(dst)

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import html
+import json
 import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 import zlib  # noqa: F401  (保留：部分旧库可能使用 zlib 压缩)
 from functools import lru_cache
@@ -170,6 +173,11 @@ def human_size(n: int) -> str:
 
 def fmt_time(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts))) if ts else ""
+
+
+def _sig_json(sig: tuple) -> list:
+    """把 (库名, (修改时间, 大小)) 的签名转成能存进 JSON 的普通列表。"""
+    return [[str(a), [int(b[0]), int(b[1])]] for a, b in sig]
 
 
 # ---------------------------------------------------------------
@@ -370,6 +378,10 @@ class Store:
         self._strangers: set[str] | None = None
         self._avatar_urls: dict[str, str] | None = None
         self._col_cache: dict[tuple[str, str], list[str]] = {}
+        self._maxid_cache: dict[str, tuple[tuple, dict]] = {}
+        self._seg_cache: dict[str, tuple[tuple, list]] = {}
+        self._seq_cache: dict[tuple[str, str], str] = {}
+        self._days_jobs: dict[str, dict] = {}
         self._self_wxid = ""
         self._counts: dict[str, tuple[tuple, int]] = {}
         self._days: dict[str, tuple[tuple, list]] = {}
@@ -398,12 +410,119 @@ class Store:
         self._table_cache[db] = (sig, tables)
         return tables
 
-    def table_db(self, table: str) -> str | None:
+    def _db_sig(self, db: str) -> tuple:
+        try:
+            st = os.stat(db)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def table_dbs(self, table: str) -> list[str]:
+        """这张消息表出现在哪些库里（一个会话的消息可能分散在多个 message_x.db 里）。"""
         table = table.lower()
-        for db in self.message_dbs:
-            if table in self._tables(db):
-                return db
-        return None
+        return [db for db in self.message_dbs if table in self._tables(db)]
+
+    def table_db(self, table: str) -> str | None:
+        """兼容旧调用：返回最新那个库（消息最多的分段所在库由 segments() 给出）。"""
+        dbs = self.table_dbs(table)
+        return dbs[0] if dbs else None
+
+    def table_max_ids(self, db: str) -> dict[str, int]:
+        """db 里每张消息表有多少行。
+
+        消息表的 local_id 就是行号（从 1 开始连续递增），所以 max(local_id) 就是行数；
+        读它只需要走一遍 b 树最右侧的叶子，瞬时完成，而 count(*) 要把整张表扫一遍
+        （实测 24 万行的表要 11 秒）。这里统一用 max(local_id) 当条数。
+        """
+        sig = self._db_sig(db)
+        hit = self._maxid_cache.get(db)
+        if hit and hit[0] == sig:
+            return hit[1]
+        out: dict[str, int] = {}
+        try:
+            conn = _connect(db)
+            try:
+                names = [str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                for name in names:
+                    low = name.lower()
+                    if not low.startswith("msg_"):
+                        continue
+                    try:
+                        mx = conn.execute(f"SELECT max(local_id) FROM [{name}]").fetchone()[0]
+                    except sqlite3.Error:
+                        continue
+                    if mx:
+                        out[low] = int(mx)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+        self._maxid_cache[db] = (sig, out)
+        return out
+
+    def segments(self, username: str) -> list[dict]:
+        """一个会话的消息分散在哪些库里，按时间从旧到新排好。
+
+        微信把同一个会话的消息按时间分到多个 message_x.db 里（每个库大约一年），
+        每个库里的 local_id 都从 1 重新开始，所以必须把全部分段拼起来才是完整聊天记录。
+        返回 [{db, idx, table, n, col, min_seq, max_seq}]：n 是这个库里的条数，
+        col 是排序用的字段（sort_seq 有索引，瞬时；没有就退回 create_time）。
+        """
+        table = self.msg_table(username)
+        dbs = self.table_dbs(table)
+        if not dbs:
+            return []
+        sig = tuple((db, self._db_sig(db)) for db in dbs)
+        hit = self._seg_cache.get(table)
+        if hit and hit[0] == sig:
+            return hit[1]
+        segs: list[dict] = []
+        for db in dbs:
+            n = self.table_max_ids(db).get(table, 0)
+            if not n:
+                continue
+            col = self._seq_col(db, table)
+            lo = hi = 0
+            try:
+                conn = _connect(db)
+                try:
+                    r = conn.execute(f"SELECT min([{col}]), max([{col}]) FROM [{table}]").fetchone()
+                    lo, hi = int(r[0] or 0), int(r[1] or 0)
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                pass
+            segs.append({"db": db, "idx": self.message_dbs.index(db), "table": table, "n": n,
+                         "col": col, "min_seq": lo, "max_seq": hi})
+        segs.sort(key=lambda s: (s["min_seq"], s["idx"]))
+        self._seg_cache[table] = (sig, segs)
+        return segs
+
+    def _seq_col(self, db: str, table: str) -> str:
+        """这张表按哪个字段排时间顺序：有 sort_seq 就用 sort_seq（有索引，取一页只要几十毫秒），
+        没有才退回 create_time（没有索引，会慢）。"""
+        key = (db, table.lower())
+        hit = self._seq_cache.get(key)
+        if hit:
+            return hit
+        col = "create_time"
+        try:
+            conn = _connect(db)
+            try:
+                have = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info([{table}])")}
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            have = set()
+        if "sort_seq" in have:
+            col = "sort_seq"
+        self._seq_cache[key] = col
+        return col
+
+    @staticmethod
+    def _raw(seg: dict, ms: int) -> int:
+        """把统一的毫秒时间换成这一段排序字段的原始值（sort_seq 本身就是毫秒，create_time 是秒）。"""
+        return int(ms) if seg["col"] == "sort_seq" else int(ms) // 1000
 
     @staticmethod
     def msg_table(username: str) -> str:
@@ -548,44 +667,82 @@ class Store:
 
         判断依据：私聊表 Msg_<md5(对方)> 里只有两个人发言——对方和本人。所以“出现在最多张私聊表里的
         发送者”就是本人（对方只出现在自己那张表里）。群聊表不参与统计。
+
+        只抽样看少量私聊表的前几十条消息（每条都是按行号直读），不扫全表；
+        结果按库文件的修改时间缓存到磁盘，重启软件不用重算。
         """
         if self._self_wxid:
             return self._self_wxid
-        tables = {self.msg_table(s["username"]) for s in self.sessions(limit=100000)
-                  if not s["username"].endswith("@chatroom")}
+        sig = tuple((os.path.basename(db), self._db_sig(db)) for db in self.message_dbs)
+        cached = self._load_self_cache(sig)
+        if cached:
+            self._self_wxid = cached
+            return cached
+        privates = [s["username"] for s in self.sessions(limit=200)
+                    if not s["username"].endswith("@chatroom")][:24]
         appears: dict[str, int] = {}
-        for db in self.message_dbs:
-            wanted = sorted(tables.intersection(self._tables(db)))
-            if not wanted:
+        for username in privates:
+            segs = self.segments(username)
+            if not segs:
                 continue
-            names = self._names(db)
+            seg = segs[-1]                      # 最新的一段就够了
+            names = self._names(seg["db"])
             try:
-                conn = _connect(db)
+                conn = _connect(seg["db"])
             except sqlite3.Error:
                 continue
             try:
-                for table in wanted:
-                    # 只看每张表开头的少量消息，避免整表扫描
-                    ids = conn.execute(
-                        f"SELECT DISTINCT real_sender_id FROM (SELECT real_sender_id FROM [{table}] LIMIT 400)"
-                    ).fetchall()
-                    for uid in {int(i or 0) for (i,) in ids}:
-                        user = names.get(uid, "")
-                        if user:
-                            appears[user] = appears.get(user, 0) + 1
-                    # 领先优势已经足够明显就不用继续数了
-                    if len(appears) > 1:
-                        ranked = sorted(appears.values(), reverse=True)
-                        if ranked[0] >= 30 and ranked[0] >= ranked[1] * 3:
-                            break
+                rows = conn.execute(f"SELECT real_sender_id FROM [{seg['table']}] LIMIT 60").fetchall()
             except sqlite3.Error:
                 continue
             finally:
                 conn.close()
+            for uid in {int(r[0] or 0) for r in rows}:
+                user = names.get(uid, "")
+                if user:
+                    appears[user] = appears.get(user, 0) + 1
+            if len(appears) > 1:
+                ranked = sorted(appears.values(), reverse=True)
+                if ranked[0] >= 8 and ranked[0] >= ranked[1] * 3:
+                    break
         best = max(appears, key=appears.get) if appears else ""
         # 至少要在 3 张私聊表里出现，才认为是本人
         self._self_wxid = best if best and appears[best] >= 3 else ""
+        self._save_self_cache(sig, self._self_wxid)
         return self._self_wxid
+
+    def _self_cache_path(self) -> str:
+        try:
+            from . import config
+
+            safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", self.name or "account")
+            return os.path.join(config.DATA_DIR, "cache", f"self_{safe}.json")
+        except Exception:  # noqa: BLE001 —— 缓存目录不可用时不影响功能
+            return ""
+
+    def _load_self_cache(self, sig: tuple) -> str:
+        path = self._self_cache_path()
+        if not path or not os.path.isfile(path):
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return ""
+        if data.get("sig") != _sig_json(sig):
+            return ""
+        return str(data.get("wxid") or "")
+
+    def _save_self_cache(self, sig: tuple, wxid: str) -> None:
+        path = self._self_cache_path()
+        if not path or not wxid:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"sig": _sig_json(sig), "wxid": wxid}, f)
+        except OSError:
+            pass
 
     def avatar(self, username: str) -> bytes | None:
         """头像：先查本地头像库；没有就按联系人表里记录的地址联网获取。"""
@@ -683,92 +840,118 @@ class Store:
             return 0
 
     def message_count(self, username: str) -> int:
-        db = self.table_db(self.msg_table(username))
-        if not db:
-            return 0
+        """会话的总条数：把分散在各库里的分段加起来（每段用 max(local_id)，瞬时）。"""
+        return sum(int(s["n"]) for s in self.seg_counts(username))
+
+    def seg_counts(self, username: str) -> list[dict]:
+        """只取每个分段的条数，不去读排序键的范围：会话列表要显示 1300 多个会话的条数，
+        每个会话都去开库读 min/max 会把启动拖到几十秒（实测 49 秒），这里只查内存里的表清单。"""
         table = self.msg_table(username)
-        try:
-            sig = (db, os.stat(db).st_mtime_ns)
-        except OSError:
-            sig = (db, 0)
-        hit = self._counts.get(table)
-        if hit and hit[0] == sig:
-            return hit[1]
-        try:
-            conn = _connect(db)
-            try:
-                n = int(conn.execute(f"SELECT count(*) FROM [{table}]").fetchone()[0])
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            return 0
-        self._counts[table] = (sig, n)
-        return n
+        out: list[dict] = []
+        for db in self.table_dbs(table):
+            n = self.table_max_ids(db).get(table, 0)
+            if n:
+                out.append({"db": db, "idx": self.message_dbs.index(db), "table": table, "n": n})
+        return out
 
     def range_count(self, username: str, start: int = 0, end: int = 0) -> int:
-        """某个时间范围内有多少条消息（导出时用来算进度）。"""
-        table = self.msg_table(username)
-        db = self.table_db(table)
-        if not db:
-            return 0
-        where, params = ["local_id > ?"], [0]
-        if start:
-            where.append("create_time >= ?")
-            params.append(int(start))
-        if end:
-            where.append("create_time <= ?")
-            params.append(int(end))
-        try:
-            conn = _connect(db)
+        """某个时间范围内有多少条消息（导出时用来算进度）：走 sort_seq 索引的范围计数，不扫表。"""
+        total = 0
+        for seg in self.segments(username):
+            col = seg["col"]
+            where, params = "", []
+            if start:
+                where += f" WHERE [{col}] >= ?"
+                params.append(self._raw(seg, int(start) * 1000))
+            if end:
+                where += " AND" if where else " WHERE"
+                where += f" [{col}] <= ?"
+                params.append(self._raw(seg, int(end) * 1000))
             try:
-                return int(conn.execute(f"SELECT count(*) FROM [{table}] WHERE " + " AND ".join(where),
-                                        params).fetchone()[0])
-            finally:
-                conn.close()
-        except (sqlite3.Error, OSError):
-            return 0
+                conn = _connect(seg["db"])
+                try:
+                    row = conn.execute(f"SELECT count(*) FROM [{seg['table']}]{where}", params).fetchone()
+                    total += int(row[0] or 0)
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                pass
+        return total
 
-    def days(self, username: str) -> list[dict]:
-        """会话里有消息的每一天：[{day, ts, count, id}]，id 是这一天第一条消息的 local_id。"""
-        db = self.table_db(self.msg_table(username))
-        if not db:
-            return []
-        try:
-            sig = (db, os.stat(db).st_mtime_ns)
-        except OSError:
-            return []
-        hit = self._days.get(username)
-        if hit and hit[0] == sig:
-            return hit[1]
+    def days(self, username: str, wait: float = 2.0) -> tuple[list[dict], bool]:
+        """会话里有消息的每一天：[{day, ts, count}]，ts 是这一天第一条消息的时间（跳到某天用）。
+
+        统计要把各分段的表扫一遍，消息多的会话可能要几秒到十几秒，所以放到后台线程里算：
+        等 wait 秒还没算完就先返回“还在算”，前端隔一会儿再来取，消息列表不受影响。
+        返回 (天数列表, 是否还在后台计算)。
+        """
+        segs = self.segments(username)
+        if not segs:
+            return [], False
+        sig = tuple((s["db"], self._db_sig(s["db"])) for s in segs)
+        job = self._days_jobs.get(username)
+        if not job or job["sig"] != sig:
+            job = {"sig": sig, "event": threading.Event(), "result": [], "done": False}
+            self._days_jobs[username] = job
+            threading.Thread(target=self._compute_days, args=(segs, job), daemon=True,
+                             name=f"days-{username[:24]}").start()
+        if not job["done"]:
+            job["event"].wait(wait)
+        if job["done"]:
+            return job["result"], False
+        return [], True
+
+    def _compute_days(self, segs: list[dict], job: dict) -> None:
+        """按天聚合（交给 SQLite 算，只把“天”那一行带回来，不把整张表读进内存）。"""
         per_day: dict[str, dict] = {}
-        try:
-            conn = _connect(db)
+        for seg in segs:
+            col, table = seg["col"], seg["table"]
+            if col == "sort_seq":
+                sql = (f"SELECT strftime('%Y-%m-%d', sort_seq / 1000, 'unixepoch', 'localtime') AS d, "
+                       f"count(*), min(sort_seq) / 1000 FROM [{table}] WHERE sort_seq > 0 GROUP BY d")
+            else:
+                sql = (f"SELECT strftime('%Y-%m-%d', create_time, 'unixepoch', 'localtime') AS d, "
+                       f"count(*), min(create_time) FROM [{table}] WHERE create_time > 0 GROUP BY d")
             try:
-                rows = conn.execute(f"SELECT local_id, create_time FROM [{self.msg_table(username)}]").fetchall()
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            return []
-        for local_id, ts in sorted(rows):
-            day = time.strftime("%Y-%m-%d", time.localtime(int(ts or 0)))
-            item = per_day.setdefault(day, {"day": day, "ts": int(ts or 0), "count": 0, "id": int(local_id)})
-            item["count"] += 1
-        out = list(per_day.values())
-        self._days[username] = (sig, out)
-        return out
+                conn = _connect(seg["db"])
+                try:
+                    rows = conn.execute(sql).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+            for day, count, first_ts in rows:
+                if not day:
+                    continue
+                ts = int(first_ts or 0)
+                item = per_day.get(day)
+                if item is None:
+                    per_day[day] = {"day": day, "ts": ts, "count": int(count or 0)}
+                else:
+                    item["count"] += int(count or 0)
+                    item["ts"] = min(item["ts"], ts) if item["ts"] else ts
+        job["result"] = sorted(per_day.values(), key=lambda d: d["day"])
+        job["done"] = True
+        job["event"].set()
 
     # ---- 消息 ----
     _COL_NAMES = ["local_id", "server_id", "local_type", "create_time", "real_sender_id", "message_content",
-                  "compress_content", "packed_info_data", "WCDB_CT_message_content"]
+                  "compress_content", "packed_info_data", "WCDB_CT_message_content", "sort_seq"]
     _COLS = ", ".join(_COL_NAMES)
+    _CT_IDX = _COL_NAMES.index("create_time")
+    _SEQ_IDX = _COL_NAMES.index("sort_seq")
 
-    def _query(self, username: str, where: str, params: list, order: str, limit: int | None):
-        db = self.table_db(self.msg_table(username))
-        if not db:
-            return []
-        table = self.msg_table(username)
+    def _row_key(self, seg: dict, row) -> tuple[int, int]:
+        """统一的排序键 (毫秒时间, 行号)：跨库合并时用它比大小。"""
+        i = self._SEQ_IDX if seg["col"] == "sort_seq" else self._CT_IDX
+        v = row[i]
+        ms = int(v) if (seg["col"] == "sort_seq" and v is not None) else int(v or 0) * 1000
+        return ms, int(row[0] or 0)
+
+    def _rows_from(self, db: str, table: str, where: str, params: list, order: str, limit: int | None) -> list:
+        """在指定的库里按行号取一批原始行（始终按 _COL_NAMES 的顺序返回）。"""
         # 不同版本的库字段不完全一样（公众号 / 企业微信的 biz 库尤其如此）：
-        # 只取这张表真正有的列，缺的列补 None，返回顺序始终与 _COLS 一致。
+        # 只取这张表真正有的列，缺的列补 None。
         cols = self._select_cols(db, table)
         if not cols:
             return []
@@ -805,63 +988,164 @@ class Store:
         self._col_cache[key] = cols
         return cols
 
-    def _rows_to_messages(self, username: str, db_of: dict, rows: list) -> list[dict]:
-        out = []
-        names = self._names(db_of["db"]) if db_of.get("db") else {}
-        me = self.self_wxid
-        for row in rows:
-            out.append(self.parse_message(username, row, names, me))
-        return out
-    def messages(self, username: str, before: int = 0, limit: int = 50, at: int = 0, after: int = 0) -> list[dict]:
+    @staticmethod
+    def _parse_cur(segs: list[dict], cur: str):
+        """游标 "库序号:毫秒时间:行号" → (库序号, 毫秒时间, 行号)；认不出来返回 None。"""
+        try:
+            parts = str(cur).split(":")
+            dbidx, ms, lid = int(parts[0]), int(parts[1]), int(parts[2])
+        except (ValueError, AttributeError, IndexError):
+            return None
+        if not any(s["idx"] == dbidx for s in segs):
+            return None
+        return dbidx, ms, lid
+
+    def _page(self, segs: list[dict], limit: int, ascending: bool, bound: tuple[int, int] | None = None,
+              at: int = 0) -> list[tuple]:
+        """从每个分段各取一小批（走 sort_seq 索引，几十毫秒），再按时间合并出 limit 条。
+
+        ascending=True 往新取，否则往旧取；bound=(毫秒, 行号) 表示从这一条之后 / 之前开始；
+        at>0 表示从该时间点（秒）开始。返回 [(排序键, 原始行, 分段)]，顺序与取数方向一致。
+        """
+        got: list[tuple] = []
+        for seg in segs:
+            col = seg["col"]
+            where, params = "", []
+            if at:
+                raw = self._raw(seg, int(at) * 1000)
+                if seg["max_seq"] < raw:
+                    continue
+                where, params = f"WHERE [{col}] >= ?", [raw]
+            elif bound is not None:
+                braw = self._raw(seg, int(bound[0]))
+                if ascending:
+                    if seg["max_seq"] < braw:
+                        continue
+                    where, params = f"WHERE [{col}] >= ?", [braw]
+                else:
+                    if seg["min_seq"] > braw:
+                        continue
+                    where, params = f"WHERE [{col}] <= ?", [braw]
+            order = f"ORDER BY [{col}] {'ASC' if ascending else 'DESC'}"
+            rows = self._rows_from(seg["db"], seg["table"], where, params, order, limit + 64)
+            if not rows:
+                continue
+            items = [(self._row_key(seg, r), r, seg) for r in rows]
+            if bound is not None and not at:
+                bkey = (int(bound[0]), int(bound[1]))
+                if ascending:
+                    items = [it for it in items if it[0] > bkey]
+                else:
+                    items = [it for it in items if it[0] < bkey]
+            got.extend(items)
+        got.sort(key=lambda it: it[0], reverse=not ascending)
+        return got[:limit]
+
+    def row_by_cur(self, username: str, cur: str):
+        """按游标取单条原始行：返回 (行, 分段)；游标无效或消息不存在时返回 None。"""
+        segs = self.segments(username)
+        if not segs or not cur:
+            return None
+        parsed = self._parse_cur(segs, cur)
+        if not parsed or parsed[2] <= 0:
+            return None
+        dbidx, _ms, lid = parsed
+        seg = next((s for s in segs if s["idx"] == dbidx), None)
+        if not seg:
+            return None
+        rows = self._rows_from(seg["db"], seg["table"], "WHERE local_id = ?", [lid], "", 1)
+        return (rows[0], seg) if rows else None
+
+    def messages(self, username: str, before: str = "", limit: int = 50, at: int = 0, after: str = "") -> list[dict]:
         """取一页消息，按时间正序返回。
 
-        before：取 local_id 小于它的消息（往旧翻）；after：取大于它的消息（往新翻）；
-        at：从这条消息开始（跳到某一天用）；都不传：最新的一页。
+        before / after：游标 "库序号:毫秒时间:行号"（由上一条 / 下一条消息的 cur 字段给出）；
+        at：从这个时间点（秒）开始，跳到某一天用；都不传：最新的一页。
+        每次只从数据库取 limit 条，不整表加载。
         """
-        db = self.table_db(self.msg_table(username))
-        if not db:
+        segs = self.segments(username)
+        if not segs:
             return []
-        if after:
-            where, params, order = "WHERE local_id > ?", [int(after)], "ORDER BY local_id ASC"
-        elif at:
-            where, params, order = "WHERE local_id >= ?", [int(at)], "ORDER BY local_id ASC"
+        limit = max(1, min(int(limit or 50), 500))
+        bound = None
+        ascending = False
+        if at:
+            ascending = True
+            got = self._page(segs, limit, True, None, int(at))
+            if not got:                         # 这一天之后没有消息了：给最新一页
+                got = self._page(segs, limit, False)
+                ascending = False
         else:
-            where, params = ("WHERE local_id < ?", [int(before)]) if before else ("", [])
-            order = "ORDER BY local_id DESC"
-            order = "ORDER BY local_id DESC"
-        rows = self._query(username, where, params, order, limit)
-        msgs = [self.parse_message(username, r, self._names(db), self.self_wxid) for r in rows]
-        if not (after or at):
-            msgs.reverse()
-        return msgs
-
-    def messages_range(self, username: str, start: int = 0, end: int = 0, batch: int = 2000):
-        """按时间范围顺序遍历（导出用），生成器。"""
-        db = self.table_db(self.msg_table(username))
-        if not db:
-            return
-        names = self._names(db)
+            if after:
+                bound = self._parse_cur(segs, after)
+                if bound:
+                    bound, ascending = (bound[1], bound[2]), True
+            elif before:
+                bound = self._parse_cur(segs, before)
+                if bound:
+                    bound = (bound[1], bound[2])
+            got = self._page(segs, limit, ascending, bound)
+        if not ascending:
+            got.reverse()
         me = self.self_wxid
-        where, params = ["local_id > ?"], [0]
-        if start:
-            where.append("create_time >= ?")
-            params.append(int(start))
-        if end:
-            where.append("create_time <= ?")
-            params.append(int(end))
-        where_sql = "WHERE " + " AND ".join(where)
+        out = []
+        for key, row, seg in got:
+            m = self.parse_message(username, row, self._names(seg["db"]), me)
+            m["cur"] = f"{seg['idx']}:{key[0]}:{key[1]}"
+            out.append(m)
+        return out
+
+    def _iter_seg(self, seg: dict, start: int, end: int, batch: int):
+        """把一个分段按时间正序逐批吐出来（走 sort_seq 索引，每批只取 batch 行）。"""
+        col = seg["col"]
+        cur_raw = self._raw(seg, int(start) * 1000) if start else 0
+        hi_raw = self._raw(seg, int(end) * 1000) if end else 0
+        seen: set[int] = set()
+        last_raw = cur_raw
         while True:
-            rows = self._query(username, where_sql, params, "ORDER BY local_id ASC", batch)
+            where = f"WHERE [{col}] >= ?"
+            params = [cur_raw]
+            if end:
+                where += f" AND [{col}] <= ?"
+                params.append(hi_raw)
+            rows = self._rows_from(seg["db"], seg["table"], where, params, f"ORDER BY [{col}] ASC", batch)
             if not rows:
                 return
+            new = 0
             for r in rows:
-                yield self.parse_message(username, r, names, me)
+                key = self._row_key(seg, r)
+                raw = self._raw(seg, key[0])
+                if raw != last_raw:
+                    seen = set()
+                    last_raw = raw
+                if key[1] in seen:
+                    continue
+                seen.add(key[1])
+                new += 1
+                yield key, r, seg
             if len(rows) < batch:
                 return
-            params[0] = rows[-1][0]
+            if new == 0:                        # 同一毫秒的行比一批还多：跳过这一组，避免死循环
+                cur_raw = last_raw + 1
+                seen = set()
+            else:
+                cur_raw = last_raw
+
+    def messages_range(self, username: str, start: int = 0, end: int = 0, batch: int = 1000):
+        """按时间范围顺序遍历（导出用），生成器：各分段逐批取，再按时间合并，不整表加载。"""
+        segs = self.segments(username)
+        if not segs:
+            return
+        me = self.self_wxid
+        names = {s["idx"]: self._names(s["db"]) for s in segs}
+        merged = heapq.merge(*[self._iter_seg(s, start, end, batch) for s in segs], key=lambda it: it[0])
+        for key, row, seg in merged:
+            m = self.parse_message(username, row, names[seg["idx"]], me)
+            m["cur"] = f"{seg['idx']}:{key[0]}:{key[1]}"
+            yield m
 
     def parse_message(self, username: str, row, names: dict, me: str) -> dict:
-        local_id, server_id, local_type, create_time, sender_id, content, compress, packed, ct1 = row
+        local_id, server_id, local_type, create_time, sender_id, content, compress, packed, ct1 = row[:9]
         mtype = int(local_type or 0) & 0xFFFFFFFF
         subtype = int(local_type or 0) >> 32
         text = decode_text(content, ct1)

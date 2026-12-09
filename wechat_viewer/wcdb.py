@@ -556,8 +556,11 @@ def _decrypt_page(enc_key: bytes, page: bytes, pgno: int) -> bytes:
     return decrypted + b"\x00" * RESERVE_SZ
 
 
-def decrypt_database(db_path: str, out_path: str, enc_key: bytes) -> bool:
-    """解密单个数据库（含同名 -wal 文件）。失败返回 False。"""
+def decrypt_database(db_path: str, out_path: str, enc_key: bytes, on_progress=None) -> bool:
+    """解密单个数据库（含同名 -wal 文件）。失败返回 False。
+
+    on_progress(已处理页数, 总页数)：每处理一批页回调一次，界面上的进度条靠它一点点往前走。
+    """
     with open(db_path, "rb") as fin:
         page1 = fin.read(PAGE_SZ)
     if len(page1) < PAGE_SZ:
@@ -566,21 +569,38 @@ def decrypt_database(db_path: str, out_path: str, enc_key: bytes) -> bool:
     if page1.startswith(SQLITE_HDR):
         log("  [跳过] 该文件未加密，直接复制")
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        total = max(1, os.path.getsize(db_path) // PAGE_SZ)
+        done = 0
         with open(db_path, "rb") as src, open(out_path, "wb") as dst:
-            dst.write(src.read())
+            while True:
+                chunk = src.read(PAGE_SZ * 256)
+                if not chunk:
+                    break
+                dst.write(chunk)
+                done += len(chunk) // PAGE_SZ
+                if on_progress:
+                    on_progress(min(done, total), total)
+        if on_progress:
+            on_progress(total, total)
         return True
     if not verify_enc_key(enc_key, page1):
         log(f"  [错误] Page 1 HMAC 验证失败 salt={page1[:SALT_SZ].hex()}")
         return False
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    total = os.path.getsize(db_path) // PAGE_SZ
+    total = max(1, os.path.getsize(db_path) // PAGE_SZ)
+    done = 0
     with open(db_path, "rb") as fin, open(out_path, "wb") as fout:
         for pgno in range(1, total + 1):
             page = fin.read(PAGE_SZ)
             if len(page) < PAGE_SZ:
                 break
             fout.write(_decrypt_page(enc_key, page, pgno))
+            done += 1
+            if on_progress and done % 256 == 0:
+                on_progress(done, total)
+    if on_progress:
+        on_progress(total, total)
 
     wal_path = db_path + "-wal"
     if os.path.exists(wal_path) and os.path.getsize(wal_path) > 0:
@@ -592,42 +612,50 @@ def decrypt_database(db_path: str, out_path: str, enc_key: bytes) -> bool:
 
 
 def decrypt_wal(wal_path: str, out_path: str, enc_key: bytes) -> int:
-    """解密 WAL 文件：头部与帧头保持原样，仅解密每帧的页数据。返回成功解密的帧数。"""
+    """解密 WAL 文件：头部与帧头保持原样，仅解密每帧的页数据。返回成功解密的帧数。
+
+    逐帧读写，不把整个 WAL 读进内存（-wal 文件可能有几百 MB）。
+    """
+    if not os.path.exists(wal_path):
+        return 0
     with open(wal_path, "rb") as f:
-        data = f.read()
-    if len(data) < 32:
-        return 0
-    magic, _ver, page_size = struct.unpack(">III", data[:12])
-    if magic not in (0x377F0682, 0x377F0683) or page_size != PAGE_SZ:
-        return 0
-    frame_size = 24 + PAGE_SZ
-    out = bytearray(data)
-    frames = 0
-    # WAL 自身不含库 salt，从同目录的主库第一页读取。
-    with open(wal_path[:-4], "rb") as f:
-        salt = f.read(SALT_SZ)
-    mac_key = _mac_key(enc_key, salt)
-    off = 32
-    while off + frame_size <= len(data):
-        pgno = struct.unpack(">I", data[off:off + 4])[0]
-        body = off + 24
-        page = data[body: body + PAGE_SZ]
-        ok = False
-        # 帧内页数据与主库页一致：pgno==1 时前 16 字节为 salt。
-        start = SALT_SZ if pgno == 1 else 0
-        hmac_data = page[start: PAGE_SZ - RESERVE_SZ + IV_SZ]
-        if page_hmac(mac_key, hmac_data, pgno) == page[PAGE_SZ - HMAC_SZ: PAGE_SZ]:
-            plain = _decrypt_page(enc_key, page, pgno)
-            out[body: body + PAGE_SZ] = plain
-            ok = True
-            frames += 1
-        if not ok:
-            break  # 遇到无法校验的帧即停止，后面的帧不可信
-        off += frame_size
+        head = f.read(32)
+        if len(head) < 32:
+            return 0
+        magic, _ver, page_size = struct.unpack(">III", head[:12])
+        if magic not in (0x377F0682, 0x377F0683) or page_size != PAGE_SZ:
+            return 0
+        # WAL 自身不含库 salt，从同目录的主库第一页读取。
+        with open(wal_path[:-4], "rb") as mf:
+            salt = mf.read(SALT_SZ)
+        mac_key = _mac_key(enc_key, salt)
+        tmp = out_path + ".part"
+        frames = 0
+        with open(tmp, "wb") as out:
+            out.write(head)
+            while True:
+                frame_head = f.read(24)
+                if len(frame_head) < 24:
+                    break
+                page = f.read(PAGE_SZ)
+                if len(page) < PAGE_SZ:
+                    break
+                pgno = struct.unpack(">I", frame_head[:4])[0]
+                # 帧内页数据与主库页一致：pgno==1 时前 16 字节为 salt。
+                start = SALT_SZ if pgno == 1 else 0
+                hmac_data = page[start: PAGE_SZ - RESERVE_SZ + IV_SZ]
+                if page_hmac(mac_key, hmac_data, pgno) != page[PAGE_SZ - HMAC_SZ: PAGE_SZ]:
+                    break  # 遇到无法校验的帧即停止，后面的帧不可信
+                out.write(frame_head)
+                out.write(_decrypt_page(enc_key, page, pgno))
+                frames += 1
     if frames == 0:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return 0
-    with open(out_path, "wb") as f:
-        f.write(out[:off])
+    os.replace(tmp, out_path)
     return frames
 
 

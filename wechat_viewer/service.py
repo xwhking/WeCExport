@@ -38,10 +38,12 @@ def run_decrypt(name: str, db_dir: str, out_dir: str, manual_key: str = "", want
     t0 = time.time()
     jobs.log(f"开始解密：{name}")
     jobs.log(f"数据库目录：{db_dir}")
+    jobs.progress(0.005, "正在准备…")
     saved = load_saved(name)
     keys: dict[str, str] = {}
     if manual_key:
         jobs.log("[*] 使用手动输入的密钥验证…")
+        jobs.progress(0.01, "正在验证密钥…")
         keys = wcdb.verify_manual_key(manual_key, db_dir)
     else:
         if saved.get("db_keys"):
@@ -49,6 +51,7 @@ def run_decrypt(name: str, db_dir: str, out_dir: str, manual_key: str = "", want
             keys = dict(saved["db_keys"])
         else:
             jobs.log("[*] 扫描微信进程内存提取数据库密钥…")
+            jobs.progress(0.01, "正在扫描微信进程内存提取密钥…")
             keys = wcdb.scan_memory_keys(db_dir)
     save_key_result(name, db_keys=keys)
 
@@ -63,17 +66,24 @@ def run_decrypt(name: str, db_dir: str, out_dir: str, manual_key: str = "", want
     ok = fail = 0
     total_size = sum(t[2] for t in targets) or 1
     done_size = 0
+    n_targets = len(targets) or 1
     os.makedirs(out_dir, exist_ok=True)
-    for rel, path, size, salt, _page1 in targets:
+    for i, (rel, path, size, salt, _page1) in enumerate(targets, 1):
         enc_hex = keys.get(salt)
-        jobs.progress(done_size / total_size, rel)
         if not enc_hex:
             jobs.log(f"  [跳过] {rel}（无对应密钥）")
             fail += 1
             done_size += size
+            jobs.progress(min(0.999, done_size / total_size), f"[{i}/{n_targets}] {rel}")
             continue
+
+        def on_progress(done_pages: int, total_pages: int, _rel=rel, _i=i, _size=size) -> None:
+            """按已处理的页数折算成整体进度：进度条是一点点往前走的，不是一个文件跳一次。"""
+            frac = (done_size + _size * (done_pages / max(1, total_pages))) / total_size
+            jobs.progress(min(0.999, max(0.0, frac)), f"[{_i}/{n_targets}] {_rel}")
+
         try:
-            if wcdb.decrypt_database(path, os.path.join(out_dir, rel), bytes.fromhex(enc_hex)):
+            if wcdb.decrypt_database(path, os.path.join(out_dir, rel), bytes.fromhex(enc_hex), on_progress):
                 ok += 1
             else:
                 fail += 1
@@ -81,11 +91,13 @@ def run_decrypt(name: str, db_dir: str, out_dir: str, manual_key: str = "", want
             jobs.log(f"  [失败] {rel}: {e}")
             fail += 1
         done_size += size
-    jobs.progress(1.0, "完成")
+        jobs.progress(min(0.999, done_size / total_size), f"[{i}/{n_targets}] {rel}")
+    jobs.progress(0.999, "数据库已处理完，正在收尾…")
     jobs.log(f"数据库解密完成：成功 {ok}，失败/跳过 {fail}，用时 {time.time() - t0:.1f}s")
 
     result = {"db_ok": ok, "db_fail": fail, "image_key": False, "out_dir": out_dir}
     if want_image_key and ok:
+        jobs.progress(0.999, "正在获取图片密钥…")
         result.update(run_image_key(name, media_dir_of(name)))
     return result
 

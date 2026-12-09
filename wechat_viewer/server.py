@@ -418,9 +418,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"counts": counts})
         if method == "GET" and path == "/api/messages":
             chat = resolve.detoken(q.get("chat", ""))
-            limit = min(int(q.get("limit", 60)), 500)
-            msgs = st.messages(chat, int(q.get("before", 0) or 0), limit,
-                               int(q.get("at", 0) or 0), int(q.get("after", 0) or 0))
+            limit = min(int(q.get("limit", 60)), 200)
+            # before / after 是游标（"库序号:毫秒时间:行号"），at 是时间点（秒）；每次只取一页
+            msgs = st.messages(chat, q.get("before", ""), limit,
+                               int(q.get("at", 0) or 0), q.get("after", ""))
             for m in msgs:
                 # 媒体信息随消息一起返回，页面不必再为每张图片单独请求一次
                 m["media"] = resolve.resolve(st, chat, m)
@@ -429,19 +430,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"messages": msgs, "count": st.message_count(chat)})
         if method == "GET" and path == "/api/days":
             chat = resolve.detoken(q.get("chat", ""))
-            return self._json({"days": st.days(chat), "self_wxid": st.self_wxid})
+            days, pending = st.days(chat, float(q.get("wait", 2.0) or 2.0))
+            return self._json({"days": days, "pending": pending, "self_wxid": st.self_wxid})
         if method == "GET" and path == "/api/emoticon":
             return self._emoticon(st, q)
         if method == "GET" and path == "/api/msgmedia":
             chat = resolve.detoken(q.get("chat", ""))
-            table = st.msg_table(chat)
-            db = st.table_db(table)
-            if not db:
-                return self._json({"error": "没有这个会话的消息表"}, 404)
-            rows = st._query(chat, "WHERE local_id=?", [int(q.get("id", 0))], "", 1)
-            if not rows:
+            got = st.row_by_cur(chat, q.get("cur", ""))
+            if not got:
                 return self._json({"error": "消息不存在"}, 404)
-            msg = st.parse_message(chat, rows[0], st._names(db), st.self_wxid)
+            row, seg = got
+            msg = st.parse_message(chat, row, st._names(seg["db"]), st.self_wxid)
+            msg["cur"] = q.get("cur", "")
             return self._json(resolve.resolve(st, chat, msg))
         if method == "GET" and path == "/api/avatar":
             data = st.avatar(q.get("u", ""))
@@ -466,7 +466,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._bytes(data, _mime(ext))
         if method == "GET" and path == "/api/voice":
             chat = resolve.detoken(q.get("chat", ""))
-            wav = st.voice_wav(chat, int(q.get("id", 0)), int(q.get("t", 0)))
+            cur = q.get("cur", "")
+            got = st.row_by_cur(chat, cur) if cur else None
+            if got:
+                local_id, create_time = int(got[0][0]), int(got[0][3] or 0)
+            else:                                   # 兼容旧链接：只有 id 和时间
+                local_id, create_time = int(q.get("id", 0)), int(q.get("t", 0))
+            wav = st.voice_wav(chat, local_id, create_time)
             if not wav:
                 return self._json({"error": "本地没有这段语音"}, 404)
             return self._bytes(wav, "audio/wav")
@@ -503,13 +509,12 @@ class Handler(BaseHTTPRequestHandler):
         hit = emos.cached(md5)
         if not hit:
             chat = resolve.detoken(q.get("chat", ""))
-            db = st.table_db(st.msg_table(chat))
-            rows = st._query(chat, "WHERE local_id=?", [int(q.get("id", 0) or 0)], "", 1) if db else []
+            got = st.row_by_cur(chat, q.get("cur", ""))
             raw = ""
-            if rows:
+            if got:
                 from .store import decode_text
 
-                raw = decode_text(rows[0][5], rows[0][8])
+                raw = decode_text(got[0][5], got[0][8])
             emos.fetch_async(md5, raw)
             return self._json({"status": "loading"}, 404)
         self.send_response(200)

@@ -90,7 +90,8 @@ def resolve(store, chat: str, msg: dict, online: bool = True) -> dict:
     if kind not in ("image", "gif", "emoji", "video", "voice", "file"):
         return out
     if kind == "voice":
-        out["voice"] = {"url": f"/api/voice?name={store.name}&chat={token(chat)}&id={msg['id']}&t={msg['time']}"}
+        cur = msg.get("cur") or str(msg.get("id", 0))
+        out["voice"] = {"url": f"/api/voice?name={store.name}&chat={token(chat)}&cur={cur}&id={msg['id']}&t={msg['time']}"}
         return out
     res = store.media
     if res is None:
@@ -108,8 +109,9 @@ def resolve(store, chat: str, msg: dict, online: bool = True) -> dict:
             # 本地是加密缓存：改为联网获取。没有 md5 就无从下载，只显示“[表情]”
             md5 = next((m for m in md5s if len(m) == 32), "")
             if md5 and online:
+                cur = msg.get("cur") or str(msg.get("id", 0))
                 out["emoji"] = {"md5": md5, "url": f"/api/emoticon?name={store.name}&chat={token(chat)}"
-                                                    f"&id={msg['id']}&md5={md5}"}
+                                                    f"&cur={cur}&id={msg['id']}&md5={md5}"}
             else:
                 out["missing"] = ""
         else:
