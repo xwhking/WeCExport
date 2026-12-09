@@ -121,9 +121,48 @@ def protobuf_hex_strings(buf: bytes) -> list[str]:
     return found
 
 
+# 标签里的属性串可能很长（表情 / 红包的 href 动辄上千字符），所以上限放得很宽：
+# 之前卡在 200 字符，结果 <emoji ...> <w_c_custom_link href="..."> 这类标签整段漏到了界面上。
+_TAG_RE = re.compile(r"<[^<>]{0,8000}>")
+_WXID_RE = re.compile(r"\$?(wxid_[0-9A-Za-z_]+)")
+_SYS_TPL_RE = re.compile(r"\$(\w+)\$")
+
+
 def _untag(s: str) -> str:
     s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s or "", flags=re.S)
-    return html.unescape(re.sub(r"<[^>]{1,200}>", "", s)).strip()
+    return html.unescape(_TAG_RE.sub("", s)).strip()
+
+
+def summarize_content(q: str) -> str:
+    """把“被引用的那条消息”的原文压成一句可读的话。
+
+    引用块里存的是被引用消息的原始 XML（表情 / 图片 / 视频 / 语音 / 红包 / 小程序…），
+    直接显示会是一大坨标签，所以这里统一翻成 [表情]、[图片] 这样的短文字。
+    """
+    s = html.unescape(q or "").strip()          # 引用内容常被转义成 &lt;msg&gt;…，先还原再看标签
+    if not s:
+        return ""
+    s = re.sub(r"^[^\n:<]{1,80}:\s*(?=<)", "", s)  # 群聊消息的前缀 "wxid_xxx: "（后面紧跟 XML 时才剥掉）
+    head = s[:600].lower()
+    if "hongbao" in head or "redpacket" in head:
+        return "[红包]"
+    if "<wcpayinfo" in head or "<paysubtype" in head or "<feedesc" in head:
+        return "[转账]"
+    if "<emoji" in head or "<gameext" in head:
+        return "[表情]"
+    if "<img" in head or "<image" in head or "<picurl" in head:
+        return "[图片]"
+    if "<videomsg" in head:
+        return "[视频]"
+    if "<voicemsg" in head:
+        return "[语音]"
+    if "<location" in head or "<poiname" in head:
+        return "[位置]"
+    if "<appmsg" in head:
+        return (xml_tag(s, "title") or xml_tag(s, "des") or "[应用消息]")[:120]
+    if "<" in s:
+        s = _untag(s)
+    return re.sub(r"\s+", " ", s).strip()[:200]
 
 
 def xml_attr(xml: str, name: str) -> str:
@@ -1173,6 +1212,44 @@ class Store:
         m = re.match(r"^([^\n:<]{1,80}):\n", text or "")
         return (m.group(1), text[m.end():]) if m else ("", text)
 
+    def _system_text(self, body: str) -> str:
+        """系统提示（10000 / 10002）的正文清洗。
+
+        原文里常见四类脏东西：图标标签 <img src="SystemMessages_xxx.png"/>、
+        带超长 href 的链接标签（红包 / 转账的 <_wc_custom_link_ …>）、
+        群聊里直接写出来的 $wxid_xxx，以及“邀请入群”这类要靠模板拼出来的提示。
+        这里全部换成干净的一句话，微信号换成昵称。
+        """
+        s = body or ""
+        tpl = self._sysmsg_template(s)
+        if tpl:
+            return self._finish_system(tpl)
+        s = re.sub(r"<img\b[^>]*>", "", s)
+        s = _untag(s)                                   # 标签去掉，链接里的文字（“红包”）保留
+        return self._finish_system(s)
+
+    def _sysmsg_template(self, body: str) -> str:
+        """模板型系统消息：<template>"$username$"邀请"$names$"加入了群聊</template> + <link_list> 里的人名。"""
+        block = xml_block(body, "sysmsgtemplate") or body
+        tpl = xml_block(block, "template")
+        if not tpl:
+            return ""
+        tpl = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", tpl, flags=re.S).strip()
+        links: dict[str, str] = {}
+        for name, inner in re.findall(r'<link\s+name="([^"]+)"[^>]*>(.*?)</link>', block, re.S):
+            names = []
+            for mem in re.findall(r"<member>(.*?)</member>", inner, re.S) or [inner]:
+                nick, user = xml_tag(mem, "nickname"), xml_tag(mem, "username")
+                names.append(nick or (self.display_name(user) if user else ""))
+            links[name] = "、".join(x for x in names if x)
+        return _SYS_TPL_RE.sub(lambda m: links.get(m.group(1), ""), tpl)
+
+    def _finish_system(self, s: str) -> str:
+        s = _WXID_RE.sub(lambda m: self.display_name(m.group(1)) or m.group(1), s or "")
+        s = re.sub(r"[ \t　]+", " ", s.replace("\n", " ")).strip()
+        s = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", s)     # 去掉中文之间多余的空格
+        return s[:300]
+
     def _fill(self, m: dict, text: str, packed: bytes, chat: str, names: dict) -> None:
         mtype, sub = m["type"], m["subtype"]
         prefix, body = self._group_prefix(text)
@@ -1221,7 +1298,7 @@ class Store:
             m["duration"] = int(xml_attr(text, "duration") or 0) // 1000
         elif mtype == 10000 or mtype == 10002:
             m["kind"] = "system"
-            m["text"] = xml_tag(body, "content") or _untag(body)
+            m["text"] = self._system_text(body)
         else:
             m["text"] = _untag(body)[:200]
 
@@ -1244,11 +1321,9 @@ class Store:
             m["file_size"] = int(xml_tag(app, "totallen") or xml_tag(xml_block(app, "appattach") or "", "totallen") or 0)
             m["text"] = f"[文件] {title}" + (f" ({human_size(m['file_size'])})" if m["file_size"] else "")
         elif aType == "57" or ref:
-            q = xml_tag(ref, "content")
-            if q.lstrip().startswith("<"):
-                q = ("[图片]" if "<img" in q else "[视频]" if "<videomsg" in q else _untag(q))
             m["kind"] = "quote"
-            m["quote"] = {"name": xml_tag(ref, "displayname"), "content": q, "type": xml_tag(ref, "type")}
+            m["quote"] = {"name": xml_tag(ref, "displayname"), "content": summarize_content(xml_block(ref, "content")),
+                          "type": xml_tag(ref, "type")}
             m["text"] = title
         elif aType == "8":
             m["kind"] = "gif"
@@ -1262,12 +1337,16 @@ class Store:
             pay = xml_block(app, "wcpayinfo")
             m["kind"] = "transfer"
             m["amount"] = xml_tag(pay, "feedesc") or xml_tag(pay, "title")
-            m["text"] = f"[转账] {m['amount']}".strip()
+            m["memo"] = xml_tag(pay, "pay_memo")
+            # paysubtype：1=发起转账 3=已收款 4=已退还
+            m["pay_status"] = {"3": "已收款", "4": "已退还"}.get(xml_tag(pay, "paysubtype"), "")
+            m["text"] = "[转账] " + " ".join(x for x in (m["amount"], m["pay_status"], m["memo"]) if x)
         elif aType == "2001":
             m["kind"] = "redpacket"
             pay = xml_block(app, "wcpayinfo") or xml
             m["amount"] = xml_tag(pay, "feedesc")
-            m["text"] = "[红包] " + (xml_tag(pay, "receivertitle") or des or title)
+            m["greeting"] = xml_tag(pay, "receivertitle") or xml_tag(pay, "sendertitle") or des or title
+            m["text"] = "[红包] " + (m["greeting"] or "")
         elif aType == "19":
             m["kind"] = "record"
             items = [(_untag(xml_tag(b, "datadesc") or xml_tag(b, "datatitle")), xml_attr(b, "datatype"))

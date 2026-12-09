@@ -279,13 +279,32 @@ button:focus-visible,input:focus-visible,select:focus-visible,.chip:focus-visibl
   border-radius:13px;padding:2px 14px;font-size:12px;line-height:20px;pointer-events:none;white-space:nowrap;
   box-shadow:0 4px 12px rgba(16,24,40,.2);backdrop-filter:blur(4px)}
 
-/* 右侧时间轴：整段聊天的疏密 + 当前位置 */
-.timeline{position:absolute;right:14px;top:50%;transform:translateY(-50%);height:72%;width:14px;cursor:pointer;z-index:4}
-.timeline canvas{display:block;width:14px;height:100%;opacity:.62}
-.tl-marker{position:absolute;right:-4px;width:6px;height:6px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 2px #fff;
-  transform:translateY(-3px);pointer-events:none;transition:top .12s linear}
-.tl-tip{position:fixed;z-index:60;background:#1a1f27;color:#fff;font-size:12px;line-height:18px;padding:3px 8px;border-radius:4px;
-  pointer-events:none;white-space:nowrap;box-shadow:0 4px 12px rgba(16,24,40,.25)}
+/* 整屏加载动画：转圈 + 气泡骨架。空屏时用它占位，不再出现“一个小黑胶囊 + 一张空卡片”的尴尬组合 */
+.feed-loading{display:flex;flex-direction:column;align-items:center;gap:14px;padding:56px 0 24px;color:var(--sub);
+  animation:fade-in .18s var(--ease)}
+.fl-ring{width:26px;height:26px;border-radius:50%;border:2.5px solid #e3e7ee;border-top-color:var(--brand);
+  animation:spin .8s linear infinite}
+.fl-text{font-size:12.5px;color:var(--mute);letter-spacing:.3px}
+.fl-bubbles{width:100%;max-width:620px;display:flex;flex-direction:column;gap:16px;margin-top:12px}
+.fl-b{display:flex;align-items:flex-start;gap:10px}
+.fl-b.right{flex-direction:row-reverse}
+.fl-b i{flex:none;width:38px;height:38px;border-radius:8px;background:#eaedf2}
+.fl-b span{display:block;height:34px;border-radius:10px;background:#eaedf2;max-width:320px}
+.fl-b i,.fl-b span{animation:pulse 1.25s var(--ease) infinite}
+
+/* 红包 / 转账卡片 */
+.bubble.pay{padding:0;overflow:hidden;background:#fff;white-space:normal}
+.msg.me .bubble.pay{background:#fff}
+.pay-card{display:flex;align-items:center;gap:12px;min-width:230px;max-width:320px;padding:12px 14px;white-space:normal}
+.pay-ico{flex:none;width:38px;height:38px;border-radius:9px;display:flex;align-items:center;justify-content:center;color:#fff}
+.pay-ico svg{width:22px;height:22px}
+.pay-card.hb .pay-ico{background:linear-gradient(160deg,#f0564a,#d9382e)}
+.pay-card.tf .pay-ico{background:linear-gradient(160deg,#f2a93b,#e58f1c)}
+.pay-main{min-width:0}
+.pay-t{font-size:12px;color:var(--mute);line-height:1.4}
+.pay-a{font-size:15px;font-weight:600;color:var(--text);line-height:1.5;word-break:break-word}
+.pay-s{font-size:12px;color:var(--sub);line-height:1.5}
+
 .to-bottom{position:absolute;right:44px;bottom:16px;z-index:4;background:#fff;border:1px solid #d3d8e0;border-radius:16px;padding:5px 14px;
   color:var(--brand);cursor:pointer;font-size:12px;box-shadow:0 4px 14px rgba(16,24,40,.12);
   transition:background .16s var(--ease),transform .16s var(--ease)}

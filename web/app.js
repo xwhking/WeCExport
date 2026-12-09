@@ -190,7 +190,6 @@ async function init() {
   $('#messages').addEventListener('scroll', onScroll);
   ['wheel', 'touchmove', 'keydown'].forEach((ev) =>
     $('#messages').addEventListener(ev, () => { lastUserScroll = Date.now(); }, { passive: true }));
-  bindTimeline();
   bindExport();
   bindData();
   renderAccounts();
@@ -316,12 +315,25 @@ function viewOf(username, name) {
     chatToken: btoa(unescape(encodeURIComponent(username))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
     feed: el('<div class="feed"></div>'), nodes: [], days: null,
     oldest: '', newest: '', count: 0, loaded: 0, eofOld: false, eofNew: false,
-    busyOld: false, busyNew: false, daysBusy: false, gen: 0, scrollTop: 0,
+    busyOld: false, busyNew: false, daysBusy: false, loading: false, failed: false, gen: 0, scrollTop: 0,
   };
   views.set(username, v);
   if (views.size > KEEP_VIEWS) views.delete([...views.keys()][0]);   // 只保留最近打开的几个会话
   return v;
 }
+
+/* 整屏还没有消息时的大块加载动画：转圈 + 几行气泡骨架，比顶部一个小黑胶囊体面得多 */
+function feedLoading(v, text = '正在加载消息…') {
+  let n = v.feed.querySelector('.feed-loading');
+  if (!n) {
+    const rows = ['left', 'right', 'left', 'left', 'right'].map((side, i) =>
+      `<div class="fl-b ${side}"><i></i><span style="width:${[46, 34, 58, 40, 52][i]}%"></span></div>`).join('');
+    n = el(`<div class="feed-loading"><div class="fl-ring"></div><div class="fl-text"></div><div class="fl-bubbles">${rows}</div></div>`);
+    v.feed.replaceChildren(n);
+  }
+  n.querySelector('.fl-text').textContent = text;
+}
+function feedLoadingOff(v) { v.feed.querySelector('.feed-loading')?.remove(); }
 
 async function openChat(username, name) {
   const v = viewOf(username, name);
@@ -342,7 +354,6 @@ async function openChat(username, name) {
   const tag = KIND_TAG[(info && info.kind) || (username.endsWith('@chatroom') ? 'group' : '')];
   const kindEl = $('#chat-kind');
   if (kindEl) { kindEl.hidden = !tag; if (tag) { kindEl.textContent = tag.t; kindEl.className = 'tag ' + tag.c; } }
-  $('#timeline').hidden = false;
   $('#date-pill').hidden = false;
   loadDays(v);
   if (v.nodes.length) {                                       // 以前打开过：原样恢复
@@ -353,11 +364,14 @@ async function openChat(username, name) {
   // 换会话时先把上一条会话的条数清掉，否则新会话没消息时会顶着旧数字
   setText('#chat-count', '加载中…');
   setText('#chat-pos', '');
-  $('#tl-marker').style.top = '0%';
   scrollTo(0);
-  setStatus(statusTop, '正在加载…');
+  setStatus(statusTop, '');                                   // 整屏加载动画已经说明一切，不要再压一个小黑胶囊
+  v.loading = true;
+  feedLoading(v);
   await loadPage(v, { latest: true });
+  v.loading = false;
   if (cur === v) {
+    feedLoadingOff(v);
     scrollTo(box().scrollHeight);
     updateChrome(v, true);
     setStatus(statusTop, v.nodes.length && v.eofOld ? '已经是最早的消息' : '');
@@ -376,10 +390,11 @@ async function loadPage(v, opts) {
   try {
     data = await api('messages', params);
   } catch (e) {
-    if (gen === v.gen && cur === v) setStatus(statusTop, `加载失败：${e.message}`);
+    if (gen === v.gen && cur === v) { v.failed = true; setStatus(statusTop, `加载失败：${e.message}`); }
     return null;
   }
   if (gen !== v.gen || cur !== v) return null;                // 期间切换了会话或跳转了日期：丢弃过期结果
+  v.failed = false;
   const msgs = data.messages;
   v.count = data.count;
   if (opts.latest || opts.at) {                               // 从头开始：清空原来的内容
@@ -472,6 +487,7 @@ async function jumpToLatest() {
   v.busyOld = v.busyNew = false;
   await loadPage(v, { latest: true });
   if (cur !== v) return;
+  feedLoadingOff(v);
   scrollTo(box().scrollHeight);
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
   updateChrome(v, true);
@@ -484,9 +500,13 @@ async function jumpToDay(day) {
   v.busyOld = v.busyNew = false;
   closeJumpMenu();
   scrollTo(0);
-  setStatus(statusTop, '正在跳转…');
+  setStatus(statusTop, '');                                   // 同样是整屏重载：用大块加载动画，不要小黑胶囊
+  v.loading = true;
+  feedLoading(v, '正在跳到这一天…');
   await loadPage(v, { at: day.ts });                          // 从这一天第一条消息的时间点开始
+  v.loading = false;
   if (cur !== v) return;
+  feedLoadingOff(v);
   scrollTo(0);                                                 // 这一天的第一条消息显示在最上面
   setStatus(statusTop, v.eofOld ? '已经是最早的消息' : '');
   updateChrome(v, true);
@@ -521,13 +541,19 @@ function showPill(text) {
   pillTimer = setTimeout(() => p.classList.remove('on'), 1600);
 }
 
-/* 更新：顶部日期标签、时间轴上的位置标记、“已显示多少条 / 大致位置” */
+/* 更新：顶部日期标签、“已显示多少条” */
 function updateChrome(v, quiet = false) {
   if (!v.nodes.length) {
-    // 这个会话在数据库里没有消息：把条数写清楚，并给一句说明，别让界面空着、也别留着上一条会话的数字
+    // 还在加载 / 请求失败：只更新条数，绝不显示“数据库里没有消息记录”的空卡片（那是加载完之后的结论）
+    if (v.loading || v.failed) {
+      setText('#chat-count', v.loading ? '加载中…' : `共 ${(v.count || 0).toLocaleString()} 条`);
+      setText('#chat-pos', '');
+      $('#chat-latest').disabled = true;
+      return;
+    }
+    // 确实加载完了但一条都没有：把条数写清楚，并给一句说明
     setText('#chat-count', `共 ${(v.count || 0).toLocaleString()} 条`);
     setText('#chat-pos', v.count ? '' : '数据库里没有这个会话的消息记录');
-    $('#tl-marker').style.top = '0%';
     $('#chat-latest').disabled = true;
     if (!v.feed.querySelector('.empty')) {
       v.feed.appendChild(el('<div class="empty">这个会话在数据库里没有消息记录<br><span class="empty-sub">可能是空会话，或消息还没同步到这台电脑</span></div>'));
@@ -543,72 +569,14 @@ function updateChrome(v, quiet = false) {
   }
   // 刚打开 / 刚跳转时不弹日期标签（屏幕上本来就看得到日期），只有滚动时才提示
   if (!quiet) showPill(dayLabel(dayKey(v.nodes[lo].dataset.ts)));
-  const before = v.count - v.loaded + lo;                     // 这条消息前面还有多少条
-  const frac = v.count ? before / v.count : 0;
-  $('#tl-marker').style.top = `${(frac * 100).toFixed(2)}%`;
+  // 只报“已经显示了多条少”这种实打实的数字；不估算“当前位置百分之几”——按条数估的位置和实际滚动位置对不上
   $('#chat-count').textContent = `共 ${v.count.toLocaleString()} 条`;
   $('#chat-pos').textContent = v.eofOld && v.eofNew ? `已显示全部 ${v.count.toLocaleString()} 条`
-    : `已显示 ${v.loaded.toLocaleString()} / ${v.count.toLocaleString()} 条 · 当前位置约 ${v.count ? Math.round(before / v.count * 100) : 0}%`;
+    : `已显示 ${v.loaded.toLocaleString()} / ${v.count.toLocaleString()} 条`;
   const atBottom = b.scrollHeight - b.clientHeight - b.scrollTop < 80;
   $('#chat-latest').disabled = v.eofNew && atBottom;
-  if (v.tlDirty && v.days?.length) drawTimeline(v);
 }
 
-/* ---------------- 时间轴（右侧）：整个会话的时间跨度 + 当前位置 ---------------- */
-function bindTimeline() {
-  const tl = $('#timeline');
-  const draw = () => { if (cur && cur.days) drawTimeline(cur); };
-  tl.addEventListener('mousemove', (e) => {
-    const v = cur;
-    if (!v || !v.days || !v.days.length) return;
-    const r = tl.getBoundingClientRect();
-    const frac = Math.min(0.999, Math.max(0, (e.clientY - r.top) / r.height));
-    const tip = $('#tl-tip');
-    tip.hidden = false;
-    tip.textContent = `${dayAt(v, frac).day}（约 ${Math.round(frac * 100)}% 处）`;
-    tip.style.left = `${Math.max(8, e.clientX - tip.offsetWidth - 22)}px`;
-    tip.style.top = `${e.clientY - 12}px`;
-  });
-  tl.addEventListener('mouseleave', () => { $('#tl-tip').hidden = true; });
-  tl.addEventListener('click', (e) => {
-    const v = cur;
-    if (!v || !v.days || !v.days.length) return;
-    const r = tl.getBoundingClientRect();
-    jumpToDay(dayAt(v, (e.clientY - r.top) / r.height));
-  });
-  new ResizeObserver(draw).observe(tl);
-}
-function dayAt(v, frac) {
-  let seen = 0;
-  for (const d of v.days) {
-    seen += d.count;
-    if (seen / v.count >= frac) return d;
-  }
-  return v.days[v.days.length - 1];
-}
-/* 整条高度对应整个会话；每一天一小段，越宽表示那天消息越多 */
-function drawTimeline(v) {
-  const cv = $('#tl-canvas'), tl = $('#timeline');
-  const w = tl.clientWidth || 14, h = tl.clientHeight;
-  if (!h || !v.days.length || !v.count) return;     // 消息总数还没取到时先不画，取到后在 updateChrome 里补画
-  v.tlDirty = false;
-  const dpr = window.devicePixelRatio || 1;
-  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-  cv.style.width = `${w}px`; cv.style.height = `${h}px`;
-  const ctx = cv.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  let seen = 0;
-  const maxDay = Math.max(...v.days.map((d) => d.count));
-  for (const d of v.days) {
-    const y0 = seen / v.count * h;
-    seen += d.count;
-    const y1 = seen / v.count * h;
-    const bw = 3 + 9 * Math.min(1, d.count / maxDay);
-    ctx.fillStyle = `rgba(47,111,208,${(0.22 + 0.6 * Math.min(1, d.count / maxDay)).toFixed(2)})`;
-    ctx.fillRect(w - bw, y0, bw, Math.max(1, y1 - y0));
-  }
-}
 async function loadDays(v) {
   if (v.days || v.daysBusy) return;
   v.daysBusy = true;
@@ -617,9 +585,8 @@ async function loadDays(v) {
     const data = await api('days', { name: state.account, chat: v.chatToken });
     if (data.pending) { pending = true; return; }             // 后台还在统计：过一会儿再来取
     v.days = data.days || [];
-    v.tlDirty = true;
-    if (cur === v) { drawTimeline(v); updateChrome(v, true); }
-  } catch (e) { /* 时间轴只是辅助显示，取不到日期不影响看消息 */ }
+    if (cur === v) updateChrome(v, true);
+  } catch (e) { /* 日期列表只是“跳到日期”用，取不到不影响看消息 */ }
   finally {
     v.daysBusy = false;
     if (pending) setTimeout(() => loadDays(v), 1200);
@@ -682,10 +649,17 @@ function emojiImg(src, b) {
   img.src = src;
   return img;
 }
+/* 兜底清洗：后端已经把引用 / 系统提示里的标签翻成人话了，这里再挡一道，任何残留的 <标签> 都不许上屏 */
+function cleanText(s) {
+  return String(s ?? '').replace(/<[^<>]{0,8000}>/g, '').replace(/\s+/g, ' ').trim();
+}
+/* 红包 / 转账卡片的小图标（用线条图标，不用彩色 emoji，保持整体克制） */
+const ICON_HB = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 9.5c2.6 1.9 5.5 2.8 9 2.8s6.4-.9 9-2.8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12.4" r="1.9" fill="currentColor"/></svg>';
+const ICON_TF = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13m0 0l-3.2-3.2M17 8l-3.2 3.2M20 16H7m0 0l3.2-3.2M7 16l3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 function renderMessage(m, v) {
   if (m.kind === 'system') {
     const n = el('<div class="sysmsg"></div>');
-    n.appendChild(richText(m.text));
+    n.appendChild(richText(cleanText(m.text)));
     return n;
   }
   const me = !!m.is_send;
@@ -697,8 +671,17 @@ function renderMessage(m, v) {
   const kind = m.kind;
   if (kind === 'text') b.appendChild(richText(m.text));
   else if (kind === 'quote') {
-    b.innerHTML = `<div class="quote">${esc(m.quote?.name)}：${esc(m.quote?.content)}</div>`;
+    const q = m.quote || {};
+    b.innerHTML = `<div class="quote">${q.name ? esc(q.name) + '：' : ''}${esc(cleanText(q.content) || '[消息]')}</div>`;
     b.appendChild(richText(m.text || ''));
+  } else if (kind === 'transfer' || kind === 'redpacket') {
+    const hb = kind === 'redpacket';
+    b.classList.add('pay');
+    b.innerHTML = `<div class="pay-card ${hb ? 'hb' : 'tf'}"><div class="pay-ico">${hb ? ICON_HB : ICON_TF}</div>`
+      + `<div class="pay-main"><div class="pay-t">${hb ? '微信红包' : '转账'}</div>`
+      + `<div class="pay-a">${esc(hb ? (m.greeting || m.amount || '恭喜发财，大吉大利') : (m.amount || '—'))}</div>`
+      + `${m.pay_status ? `<div class="pay-s">${esc(m.pay_status)}</div>` : ''}`
+      + `${m.memo ? `<div class="pay-s">备注：${esc(m.memo)}</div>` : ''}</div></div>`;
   } else if (kind === 'link' || kind === 'app') {
     b.innerHTML = `<div class="card">${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.text)}</a>` : `<span class="t">${esc(m.text)}</span>`}
       ${m.des ? `<div class="d">${esc(m.des)}</div>` : ''}${m.source ? `<div class="src">${esc(m.source)}</div>` : ''}</div>`;
